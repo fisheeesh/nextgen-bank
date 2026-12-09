@@ -970,6 +970,10 @@ async def generate_user_statement(
             statement_id=statement_id,
         )
 
+        celery_app.backend.client.setex(
+            f"statement:{statement_id}:owner", STATEMENT_OWNER_TTL_SECONDS, str(user_id)
+        )
+
         return {
             "status": "pending",
             "message": "Statement generation initiated",

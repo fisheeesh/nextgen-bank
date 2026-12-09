@@ -11,7 +11,7 @@ from ....bank_account.models import BankAccount
 
 logger = get_logger()
 
-router = APIRouter(prefix="/bank-acount")
+router = APIRouter(prefix="/bank-account")
 
 
 @router.post(
@@ -105,9 +105,22 @@ async def generate_statement(
 
 
 @router.get("/statement/{statement_id}")
-async def get_statement(statement_id: str) -> Response:
+async def get_statement(statement_id: str, current_user: CurrentUser) -> Response:
     try:
         redis_client = celery_app.backend.client
+        owner_id = redis_client.get(f"statement:{statement_id}:owner")
+        if isinstance(owner_id, bytes):
+            owner_id = owner_id.decode()
+
+        if owner_id != str(current_user.id):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "status": "error",
+                    "message": "Statement not found or has expired",
+                },
+            )
+
         pdf_data = redis_client.get(f"statement:{statement_id}")
 
         if not pdf_data:
