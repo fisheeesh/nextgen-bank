@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f local.yml
 
-.PHONY: network env build up down down-v logs config makemigrations migrate seed-db history current downgrade inspect-network psql train
+.PHONY: network env build up down down-v logs config makemigrations migrate seed-db history current downgrade inspect-network psql train reset-limits
 
 network:
 	docker network inspect nextgen_local_nw >/dev/null 2>&1 || docker network create nextgen_local_nw
@@ -52,3 +52,6 @@ psql:
 
 train:
 	$(COMPOSE) exec celeryworker celery -A app.core.celery_app call train_fraud_detection_model --queue ml_tasks
+
+reset-limits:
+	$(COMPOSE) exec redis sh -c 'redis-cli --scan --pattern "ratelimit:*" | xargs -r redis-cli del'
