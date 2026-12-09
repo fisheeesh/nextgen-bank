@@ -1002,6 +1002,15 @@ async def review_flagged_transaction(
     session: AsyncSession,
 ) -> dict:
     try:
+        if is_fraud and approve_transaction:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "status": "error",
+                    "message": "A transaction confirmed as fraud cannot be approved",
+                },
+            )
+
         query = (
             select(Transaction, TransactionRiskScore)
             .join(TransactionRiskScore)
@@ -1029,33 +1038,39 @@ async def review_flagged_transaction(
                 },
             )
 
+        # * both verdicts are recorded so the training set gets confirmed negatives as well as fraud
+        risk_score.is_confirmed_fraud = is_fraud
+        risk_score.reviewed_by = reviewer_id
+
         if is_fraud:
             transaction.ai_review_status = AIReviewStatusEnum.CONFIRMED_FRAUD
-            risk_score.is_confirmed_fraud = True
-            risk_score.reviewed_by = reviewer_id
             transaction.status = TransactionStatusEnum.Failed
         else:
             transaction.ai_review_status = AIReviewStatusEnum.CLEARED
 
-        if approve_transaction:
-            if transaction.transaction_type == TransactionTypeEnum.Transfer:
-                await _complete_approved_transfer(transaction, session)
-            elif transaction.transaction_type == TransactionTypeEnum.Withdrawal:
-                await _complete_approved_withdrawal(transaction, session)
-
-        if not transaction.transaction_metadata:
-            transaction.transaction_metadata = {}
-
-        transaction.transaction_metadata["fraud_review"] = {
-            "reviewed_at": datetime.now(timezone.utc).isoformat(),
-            "reviewerd_by": str(reviewer_id),
-            "is_fraud": is_fraud,
-            "notes": notes,
+        transaction.transaction_metadata = {
+            **(transaction.transaction_metadata or {}),
+            "fraud_review": {
+                "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                "reviewed_by": str(reviewer_id),
+                "is_fraud": is_fraud,
+                "approved": approve_transaction,
+                "notes": notes,
+            },
         }
 
         session.add(transaction)
         session.add(risk_score)
         await session.commit()
+        await session.refresh(transaction)
+        await session.refresh(risk_score)
+
+        # * the verdict is committed first so it survives even if executing the held payment fails
+        if approve_transaction:
+            if transaction.transaction_type == TransactionTypeEnum.Transfer:
+                await _complete_approved_transfer(transaction, session)
+            elif transaction.transaction_type == TransactionTypeEnum.Withdrawal:
+                await _complete_approved_withdrawal(transaction, session)
 
         return {
             "status": "success",
@@ -1063,10 +1078,16 @@ async def review_flagged_transaction(
             "transaction_id": str(transaction_id),
             "is_fraud": is_fraud,
             "review_status": transaction.ai_review_status,
+            "transaction_status": transaction.status,
             "risk_score": risk_score.risk_score,
         }
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "error", "message": str(e)},
+        )
     except Exception as e:
         logger.error(f"Error review transaction: {e}")
         raise HTTPException(
@@ -1079,17 +1100,35 @@ async def review_flagged_transaction(
         )
 
 
+async def _mark_approval_failed(
+    transaction: Transaction, reason: str, session: AsyncSession
+) -> None:
+    await session.rollback()
+    # ? rollback expired the ORM object; reload it so reading
+    # ? transaction_metadata below doesn't trigger a sync lazy load (greenlet error)
+    await session.refresh(transaction)
+
+    transaction.status = TransactionStatusEnum.Failed
+    transaction.transaction_metadata = {
+        **(transaction.transaction_metadata or {}),
+        "failure_reason": reason,
+        "failed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    session.add(transaction)
+    await session.commit()
+
+
 async def _complete_approved_transfer(transaction: Transaction, session: AsyncSession):
     try:
         sender = await session.get(User, transaction.sender_id)
-
         receiver = await session.get(User, transaction.receiver_id)
 
-        sender_account = await session.get(BankAccount, transaction.sender_account_id)
-
-        receiver_account = await session.get(
-            BankAccount, transaction.receiver_account_id
+        accounts = await _lock_accounts(
+            session, transaction.sender_account_id, transaction.receiver_account_id
         )
+        sender_account = accounts.get(transaction.sender_account_id)  # type: ignore[arg-type]
+        receiver_account = accounts.get(transaction.receiver_account_id)  # type: ignore[arg-type]
 
         if not sender:
             raise ValueError("Sender not found")
@@ -1100,93 +1139,69 @@ async def _complete_approved_transfer(transaction: Transaction, session: AsyncSe
         if not receiver_account:
             raise ValueError("Receiver account not found")
 
-        if not transaction.transaction_metadata:
-            raise ValueError("Transaction metadata is missing")
-
-        converted_amount_str = transaction.transaction_metadata.get("converted_amount")
+        metadata = transaction.transaction_metadata or {}
+        converted_amount_str = metadata.get("converted_amount")
 
         if not converted_amount_str:
             raise ValueError("Converted amount is missing from metadata")
 
         try:
             converted_amount = Decimal(converted_amount_str)
-        except (TypeError, ValueError):
+        except (TypeError, ArithmeticError):
             raise ValueError(f"Invalid converted amount format: {converted_amount_str}")
 
-        current_sender_balance = Decimal(str(sender_account.balance))
-
-        if current_sender_balance < transaction.amount:
+        if sender_account.balance < transaction.amount:
             raise ValueError("Insufficient balance for transfer")
 
-        try:
-            sender_account.balance = float(current_sender_balance - transaction.amount)
+        transaction.balance_before = sender_account.balance
+        sender_account.balance = sender_account.balance - transaction.amount
+        receiver_account.balance = receiver_account.balance + converted_amount
+        transaction.balance_after = sender_account.balance
 
-            receiver_account.balance = float(
-                Decimal(str(receiver_account.balance)) + converted_amount
-            )
-
-            transaction.status = TransactionStatusEnum.Completed
-            transaction.completed_at = datetime.now(timezone.utc)
-
-            session.add(sender_account)
-            session.add(receiver_account)
-            session.add(transaction)
-
-            await session.commit()
-
-            await session.refresh(transaction)
-            await session.refresh(sender_account)
-            await session.refresh(receiver_account)
-
-            try:
-                await send_transfer_alert(
-                    sender_email=sender.email,
-                    receiver_email=receiver.email,
-                    sender_name=sender.full_name,
-                    receiver_name=receiver.full_name,
-                    sender_account_number=sender_account.account_number or "Unknown",
-                    receiver_account_number=receiver_account.account_name or "Unknown",
-                    amount=transaction.amount,
-                    converted_amount=converted_amount,
-                    sender_currency=sender_account.currency,
-                    receiver_currency=receiver_account.currency,
-                    exchange_rate=Decimal(
-                        transaction.transaction_metadata.get("conversion_rate", "1"),
-                    ),
-                    conversion_fee=Decimal(
-                        transaction.transaction_metadata.get("conversion_fee", "0"),
-                    ),
-                    description=transaction.description,
-                    reference=transaction.reference,
-                    transaction_date=transaction.completed_at or transaction.created_at,
-                    sender_balance=Decimal(str(sender_account.balance)),
-                    receiver_balance=Decimal(str(receiver_account.balance)),
-                )
-                logger.info(
-                    f"Successfully send transfer approval notification for transaction {transaction.reference}"
-                )
-            except Exception as e:
-                logger.error(f"Failed to send transer approval notification: {e}")
-        except Exception as e:
-            await session.rollback()
-            raise ValueError(f"Failed to process transfer: {str(e)}")
-    except ValueError as e:
-        await session.rollback()
-        logger.error(f"Validation error in _complete_approved_transfer: {e}")
-
-        # ? rollback expired the ORM object; reload it so reading
-        # ? transaction_metadata below doesn't trigger a sync lazy load (greenlet error)
-        await session.refresh(transaction)
-
-        transaction.status = TransactionStatusEnum.Failed
+        transaction.status = TransactionStatusEnum.Completed
+        transaction.completed_at = datetime.now(timezone.utc)
         transaction.transaction_metadata = {
-            **(transaction.transaction_metadata or {}),
-            "failure_reason": str(e),
-            "failed_at": datetime.now(timezone.utc).isoformat(),
+            key: value for key, value in metadata.items() if key != TRANSFER_OTP_KEY
         }
 
+        session.add(sender_account)
+        session.add(receiver_account)
         session.add(transaction)
+
         await session.commit()
+
+        await session.refresh(transaction)
+        await session.refresh(sender_account)
+        await session.refresh(receiver_account)
+
+        try:
+            await send_transfer_alert(
+                sender_email=sender.email,
+                receiver_email=receiver.email,
+                sender_name=sender.full_name,
+                receiver_name=receiver.full_name,
+                sender_account_number=sender_account.account_number or "Unknown",
+                receiver_account_number=receiver_account.account_number or "Unknown",
+                amount=transaction.amount,
+                converted_amount=converted_amount,
+                sender_currency=sender_account.currency,
+                receiver_currency=receiver_account.currency,
+                exchange_rate=Decimal(metadata.get("conversion_rate", "1")),
+                conversion_fee=Decimal(metadata.get("conversion_fee", "0")),
+                description=transaction.description,
+                reference=transaction.reference,
+                transaction_date=transaction.completed_at or transaction.created_at,
+                sender_balance=sender_account.balance,
+                receiver_balance=receiver_account.balance,
+            )
+            logger.info(
+                f"Successfully send transfer approval notification for transaction {transaction.reference}"
+            )
+        except Exception as e:
+            logger.error(f"Failed to send transfer approval notification: {e}")
+    except ValueError as e:
+        logger.error(f"Validation error in _complete_approved_transfer: {e}")
+        await _mark_approval_failed(transaction, str(e), session)
         raise
     except Exception as e:
         await session.rollback()
@@ -1199,78 +1214,63 @@ async def _complete_approved_withdrawal(
 ):
     try:
         user = await session.get(User, transaction.sender_id)
-
-        account = await session.get(BankAccount, transaction.sender_account_id)
+        account = (await _lock_accounts(session, transaction.sender_account_id)).get(
+            transaction.sender_account_id  # type: ignore[arg-type]
+        )
 
         if not user:
             raise ValueError("User not found")
         if not account:
-            raise ValueError("Receiver not found")
+            raise ValueError("Account not found")
 
-        if Decimal(str(account.balance)) < transaction.amount:
+        if account.balance < transaction.amount:
             raise ValueError("Insufficient balance for withdrawal")
 
-        try:
-            account.balance = float(Decimal(str(account.balance)) - transaction.amount)
+        transaction.balance_before = account.balance
+        account.balance = account.balance - transaction.amount
+        transaction.balance_after = account.balance
 
-            transaction.status = TransactionStatusEnum.Completed
-            transaction.completed_at = datetime.now(timezone.utc)
+        transaction.status = TransactionStatusEnum.Completed
+        transaction.completed_at = datetime.now(timezone.utc)
 
-            session.add(account)
-            session.add(transaction)
-
-            await session.commit()
-
-            await session.refresh(transaction)
-            await session.refresh(account)
-
-            try:
-                await send_withdrawal_alert(
-                    email=user.email,
-                    full_name=user.full_name,
-                    amount=transaction.amount,
-                    account_name=account.account_name,
-                    account_number=account.account_number or "Unknown",
-                    currency=account.currency.value,
-                    description=transaction.description,
-                    transaction_date=transaction.completed_at or transaction.created_at,
-                    reference=transaction.reference,
-                    balance=Decimal(str(account.balance)),
-                )
-                logger.info(
-                    f"Successfully send withdrawal approval notification for transaction {transaction.reference}"
-                )
-            except Exception as e:
-                logger.error(f"Failed to send withdrawal approval notification: {e}")
-        except Exception as e:
-            await session.rollback()
-            raise ValueError(f"Failed to process withdrawal: {str(e)}")
-    except ValueError as e:
-        await session.rollback()
-        logger.error(f"Validation error in _complete_approved_withdrawal: {e}")
-
-        # ? rollback expired the ORM object; reload it so reading
-        # ? transaction_metadata below doesn't trigger a sync lazy load (greenlet error)
-        await session.refresh(transaction)
-
-        transaction.status = TransactionStatusEnum.Failed
-        transaction.transaction_metadata = {
-            **(transaction.transaction_metadata or {}),
-            "failure_reason": str(e),
-            "failed_at": datetime.now(timezone.utc).isoformat(),
-        }
-
+        session.add(account)
         session.add(transaction)
+
         await session.commit()
+
+        await session.refresh(transaction)
+        await session.refresh(account)
+
+        try:
+            await send_withdrawal_alert(
+                email=user.email,
+                full_name=user.full_name,
+                amount=transaction.amount,
+                account_name=account.account_name,
+                account_number=account.account_number or "Unknown",
+                currency=account.currency.value,
+                description=transaction.description,
+                transaction_date=transaction.completed_at or transaction.created_at,
+                reference=transaction.reference,
+                balance=account.balance,
+            )
+            logger.info(
+                f"Successfully send withdrawal approval notification for transaction {transaction.reference}"
+            )
+        except Exception as e:
+            logger.error(f"Failed to send withdrawal approval notification: {e}")
+    except ValueError as e:
+        logger.error(f"Validation error in _complete_approved_withdrawal: {e}")
+        await _mark_approval_failed(transaction, str(e), session)
         raise
     except Exception as e:
         await session.rollback()
-        logger.error(f"Unexpected error in _complete_approved_transfer: {e}")
+        logger.error(f"Unexpected error in _complete_approved_withdrawal: {e}")
         raise
 
 
 async def get_user_risk_history(
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | None,
     session: AsyncSession,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
@@ -1279,11 +1279,12 @@ async def get_user_risk_history(
     limit: int = 0,
 ) -> tuple[list[dict], int]:
     try:
-        base_query = (
-            select(Transaction, TransactionRiskScore)
-            .join(TransactionRiskScore)
-            .where(Transaction.sender_id == user_id)
+        base_query = select(Transaction, TransactionRiskScore).join(
+            TransactionRiskScore
         )
+
+        if user_id:
+            base_query = base_query.where(Transaction.sender_id == user_id)
 
         if start_date:
             base_query = base_query.where(Transaction.created_at >= start_date)
