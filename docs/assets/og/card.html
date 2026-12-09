@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;700;900&family=Roboto+Mono:wght@500;700&display=block" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #071a1a;
+    --bg-glow: #0b2b29;
+    --ink: #e8f6f3;
+    --accent: #1fc8a9;
+    --accent-deep: #009688;
+    --muted: #8fb0aa;
+    --line: #17423d;
+    --danger: #ff7a7a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1200px; height: 630px; }
+  body {
+    position: relative;
+    overflow: hidden;
+    font-family: "Roboto", sans-serif;
+    color: var(--ink);
+    background:
+      radial-gradient(900px 520px at 88% 30%, var(--bg-glow) 0%, transparent 70%),
+      radial-gradient(600px 400px at 0% 100%, #0a2220 0%, transparent 70%),
+      var(--bg);
+  }
+  .grid {
+    position: absolute; inset: 0;
+    background-image:
+      linear-gradient(var(--line) 1px, transparent 1px),
+      linear-gradient(90deg, var(--line) 1px, transparent 1px);
+    background-size: 48px 48px;
+    opacity: 0.35;
+    mask-image: radial-gradient(700px 500px at 85% 45%, black 0%, transparent 75%);
+  }
+  .watermark {
+    position: absolute; right: -90px; top: -60px;
+    width: 560px; height: 560px; opacity: 0.06;
+  }
+  .content {
+    position: absolute; left: 72px; top: 64px; bottom: 60px; width: 690px;
+    display: flex; flex-direction: column;
+  }
+  .brand { display: flex; align-items: center; gap: 18px; }
+  .brand svg { width: 64px; height: 64px; }
+  .name { font-size: 38px; font-weight: 900; letter-spacing: -0.5px; }
+  .eyebrow {
+    margin-top: 6px; font-family: "Roboto Mono", monospace; font-size: 15px;
+    letter-spacing: 3px; color: var(--accent); text-transform: uppercase;
+  }
+  h1 {
+    margin-top: 58px; font-size: 58px; line-height: 1.08; font-weight: 900; letter-spacing: -1.2px;
+  }
+  h1 span { display: block; }
+  h1 .hl { color: var(--accent); }
+  .tags {
+    margin-top: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+    font-family: "Roboto Mono", monospace; font-size: 17px; color: var(--muted); flex-wrap: nowrap;
+  }
+  .tags i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-deep); display: inline-block; }
+  .card {
+    position: absolute; right: 44px; top: 150px; width: 380px;
+    border: 1px solid #1d5a52; border-radius: 16px; padding: 20px 22px;
+    background: rgba(6, 26, 25, 0.82);
+    font-family: "Roboto Mono", monospace; font-size: 15px; line-height: 1.75;
+
+    box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
+  }
+  .card .method { color: var(--accent); font-weight: 700; }
+  .card .path { color: var(--ink); }
+  .card .row { display: flex; justify-content: space-between; }
+  .card .k { color: var(--muted); }
+  .card .v { color: var(--ink); }
+  .card .flag { color: var(--danger); font-weight: 700; }
+  .card .bar { position: relative; height: 8px; border-radius: 4px; margin: 12px 0 8px; background: linear-gradient(90deg, var(--accent-deep) 0%, var(--accent) 60%, var(--danger) 70%, var(--danger) 100%); }
+  .card .bar em { position: absolute; left: 70%; top: -5px; width: 2px; height: 18px; background: var(--ink); }
+  .card hr { border: 0; border-top: 1px dashed #1d5a52; margin: 10px 0; }
+  .logo {
+    position: absolute; width: 58px; height: 58px; padding: 12px;
+    border-radius: 16px; background: rgba(232, 246, 243, 0.06);
+    border: 1px solid rgba(31, 200, 169, 0.18);
+  }
+  .logo img { width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+  <div class="grid"></div>
+
+  <svg class="watermark" viewBox="0 0 64 64" aria-hidden="true">
+    <rect x="2" y="2" width="60" height="60" rx="16" fill="none" stroke="#1fc8a9" stroke-width="3"/>
+    <path d="M18 46V18l14 18V18M38 32h10v14H38a8 8 0 0 1-8-8v-6a8 8 0 0 1 8-8h10" fill="none" stroke="#1fc8a9" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>
+
+  <div class="content">
+    <div class="brand">
+      <svg viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="0" y="0" width="64" height="64" rx="16" fill="#009688"/>
+        <path d="M17 46V18l14 18V18M36 32h11v14H38a7 7 0 0 1-7-7v-14a7 7 0 0 1 7-7h9" fill="none" stroke="#e8f6f3" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div>
+        <div class="name">NextGen Bank</div>
+        <div class="eyebrow">FastAPI banking API</div>
+      </div>
+    </div>
+
+    <h1>
+      <span>Modern banking API,</span>
+      <span class="hl">every transfer scored</span>
+      <span class="hl">by AI before it moves.</span>
+    </h1>
+
+    <div class="tags">
+      <span>FastAPI</span><i></i>
+      <span>PostgreSQL</span><i></i>
+      <span>Celery</span><i></i>
+      <span>Gradient Boosting</span><i></i>
+      <span>MLflow</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div><span class="method">POST</span> <span class="path">/transfer/initiate</span></div>
+    <hr />
+    <div class="row"><span class="k">features</span><span class="v">61 per transfer</span></div>
+    <div class="row"><span class="k">model</span><span class="v">Gradient Boosting</span></div>
+    <div class="bar"><b></b><em></em></div>
+    <div class="row"><span class="k">score &lt; 0.70</span><span class="v">email OTP, settle</span></div>
+    <div class="row"><span class="k">score &gt;= 0.70</span><span class="flag">flagged, held</span></div>
+    <div class="row"><span class="k">then</span><span class="v">executive review</span></div>
+  </div>
+
+  <div class="logo" style="left: 860px; top: 44px; transform: rotate(-8deg);"><img src="logos/fastapi.svg" alt="" /></div>
+  <div class="logo" style="left: 1080px; top: 64px; transform: rotate(6deg);"><img src="logos/scikitlearn.svg" alt="" /></div>
+  <div class="logo" style="left: 968px; top: 30px; transform: rotate(4deg); width: 50px; height: 50px; padding: 10px;"><img src="logos/mlflow.svg" alt="" /></div>
+  <div class="logo" style="left: 852px; top: 492px; transform: rotate(7deg);"><img src="logos/postgresql.svg" alt="" /></div>
+  <div class="logo" style="left: 966px; top: 520px; transform: rotate(-5deg); width: 52px; height: 52px; padding: 10px;"><img src="logos/redis.svg" alt="" /></div>
+  <div class="logo" style="left: 1074px; top: 486px; transform: rotate(-8deg);"><img src="logos/docker.svg" alt="" /></div>
+</body>
+</html>
