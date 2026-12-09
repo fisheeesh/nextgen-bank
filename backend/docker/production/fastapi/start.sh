@@ -1,12 +1,10 @@
 #!/bin/bash
 
 set -o errexit
-
 set -o nounset
-
 set -o pipefail
 
-exec /usr/local/bin/gunicorn backend.app.main:app \
+exec gunicorn app.main:app \
     --workers 4 \
     --worker-class uvicorn.workers.UvicornWorker \
     --bind 0.0.0.0:8000 \
@@ -16,4 +14,3 @@ exec /usr/local/bin/gunicorn backend.app.main:app \
     --error-logfile - \
     --log-level info \
     --forwarded-allow-ips "*"
-
