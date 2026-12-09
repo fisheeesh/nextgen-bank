@@ -1,4 +1,4 @@
-<img src="docs/assets/banner.png" alt="NextGen Bank: Banking API with AI fraud detection" width="100%" />
+<img src="docs/assets/banner.png" alt="NextGen Bank: modern banking API, every transfer scored by AI before it moves" width="100%" />
 
 # NextGen Bank
 
