@@ -13,5 +13,8 @@ set -o nounset
 # ? By default, our pipeline exit status is that the last command in the pipeline
 set -o pipefail
 
+# ! only the api container migrates, workers sharing this image would otherwise race on a fresh database
+alembic upgrade head
+
 # ? 0.0.0.0 tells the server to listen on all available network interfaces
 exec uvicorn app.main:app --app-dir /src/backend --host 0.0.0.0 --port 8000 --reload

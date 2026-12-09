@@ -45,20 +45,4 @@ END
 
 >&2 echo 'PostgreSQL is ready to accept connection'
 
-echo "Running database migrations..."
-
-# * Simple approach: just run alembic upgrade head
-# * Alembic will handle creating the version table if it doesn't exist
-echo "Running: alembic upgrade head"
-alembic upgrade head
-
-if [ $? -eq 0 ]; then
-    echo "Migrations completed successfully"
-else
-    echo "Migration failed with exit code $?"
-    exit 1
-fi
-
->&2 echo 'Migrations applied'
-
 exec "$@"
