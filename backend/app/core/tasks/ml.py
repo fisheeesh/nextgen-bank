@@ -34,6 +34,7 @@ class MLModelTrainingTask(Task):
     bind=True,
     max_retries=2,
     soft_time_limit=1800,
+    time_limit=2100,
 )
 def train_fraud_detection_model(
     self,
@@ -97,7 +98,42 @@ def train_fraud_detection_model(
         if mlflow.active_run():
             mlflow.end_run()
 
+        if isinstance(e, ValueError):
+            raise
+
         raise self.retry(exc=e, countdown=300)
+
+
+@celery_app.task(name="evaluate_fraud_model_performance", bind=True)
+def evaluate_fraud_model_performance(self, days: int = 7) -> dict:
+    from ...auth.models import User  # noqa: F401
+    from ...bank_account.models import BankAccount  # noqa: F401
+    from ...core.ai.models import TransactionRiskScore  # noqa: F401
+    from ...core.ml.deployment import ModelDeployer
+    from ...core.ml.evaluation import ModelEvaluator
+    from ...next_of_kin.models import NextOfKin  # noqa: F401
+    from ...transactions.models import Transaction  # noqa: F401
+    from ...user_profile.models import Profile  # noqa: F401
+    from ...virtual_card.models import VirtualCard  # noqa: F401
+
+    async def _evaluate() -> dict:
+        async with async_session() as session:
+            deployed = await ModelDeployer(session).get_deployed_model()
+
+            if not deployed:
+                return {"status": "no_action", "message": "No deployed model to evaluate"}
+
+            end_date = datetime.now(timezone.utc)
+            report = await ModelEvaluator(session).evaluate_model_performance(
+                model_id=deployed.id,
+                start_date=end_date - timedelta(days=days),
+                end_date=end_date,
+            )
+            return {"status": "evaluated", **report}
+
+    result = asyncio.run(_evaluate())
+    logger.info(f"Model evaluation completed: {result['status']}")
+    return result
 
 
 @celery_app.task(name="auto_deploy_best_model", bind=True)
