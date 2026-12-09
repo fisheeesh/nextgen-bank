@@ -12,7 +12,7 @@ router = APIRouter(prefix="/next-of-kin")
 
 @router.post(
     "/create",
-    response_model=NextOfKinCreateSchema,
+    response_model=NextOfKinReadSchema,
     status_code=status.HTTP_201_CREATED,
     description="Create a new next of kin. Maximum 3 per user, only one can be primary",
 )

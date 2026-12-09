@@ -21,7 +21,7 @@ from ....core.tasks.ml import (
 
 logger = get_logger()
 
-router = APIRouter(prefix="/ml", tags=["Machine Learning"])
+router = APIRouter(prefix="/ml")
 
 
 class TrainingRequest(BaseModel):
