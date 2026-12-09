@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlmodel import select
+from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from ...auth.models import User
@@ -27,6 +27,20 @@ async def get_primary_bank_account(
 
     result = await session.exec(statement)
     return result.first()
+
+
+async def get_user_bank_accounts(
+    user_id: UUID,
+    session: AsyncSession,
+) -> list[BankAccount]:
+    statement = (
+        select(BankAccount)
+        .where(BankAccount.user_id == user_id)
+        .order_by(desc(BankAccount.is_primary), BankAccount.created_at)
+    )
+
+    result = await session.exec(statement)
+    return list(result.all())
 
 
 async def validate_user_kyc(user: User) -> bool:
