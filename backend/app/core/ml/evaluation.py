@@ -122,11 +122,6 @@ class ModelEvaluator:
             if not start_date:
                 start_date = end_date - timedelta(days=30)
 
-            if model.mlflow_run_id:
-                with mlflow.start_run(run_id=model.mlflow_run_id):
-                    mlflow.log_param("evaluation_start_date", start_date.isocalendar())
-                    mlflow.log_param("evaluation_end_date", end_date.isoformat())
-
             query = select(ModelPrediction).where(
                 ModelPrediction.model_id == model_id,
                 ModelPrediction.prediction_timestamp >= start_date,
@@ -158,20 +153,14 @@ class ModelEvaluator:
                     },
                 }
 
-            transactions = []
+            tx_result = await self.session.exec(
+                select(Transaction).where(Transaction.id.in_(transaction_ids))  # type: ignore[attr-defined]
+            )
 
-            for tx_id in transaction_ids:
-                tx_query = select(Transaction).where(Transaction.id == tx_id)
-
-                tx_result = await self.session.exec(tx_query)
-                tx = tx_result.first()
-
-                if tx:
-                    transactions.append(tx)
-
+            # ! ground truth is the analyst verdict, a FLAGGED status is only the model's own guess
             transaction_status_map = {
-                t.id: (t.ai_review_status == AIReviewStatusEnum.FLAGGED)
-                for t in transactions
+                t.id: (t.ai_review_status == AIReviewStatusEnum.CONFIRMED_FRAUD)
+                for t in tx_result.all()
             }
 
             prediction_scores = [
@@ -202,19 +191,26 @@ class ModelEvaluator:
             }
 
             if model.mlflow_run_id:
-                with mlflow.start_run(run_id=model.mlflow_run_id):
-                    for metric_name, metirc_value in metrics.items():
-                        if isinstance(metirc_value, (int, float)):
-                            mlflow.log_metric(f"eval_{metric_name}", metirc_value)
-                    if "confusion_matric" in metrics:
-                        import json
-
-                        cm_path = "/tmp/confusion_matrix.json"
-
-                        with open(cm_path, "w") as f:
-                            json.dump(metrics["confusion_matrix"], f)
-
-                        mlflow.log_artifact(cm_path, "evaluation")
+                try:
+                    with mlflow.start_run(run_id=model.mlflow_run_id):
+                        mlflow.set_tags(
+                            {
+                                "last_evaluation_start": start_date.isoformat(),
+                                "last_evaluation_end": end_date.isoformat(),
+                            }
+                        )
+                        mlflow.log_metrics(
+                            {
+                                f"eval_{name}": float(value)
+                                for name, value in metrics.items()
+                                if isinstance(value, (int, float))
+                            }
+                        )
+                        mlflow.log_dict(
+                            metrics["confusion_matrix"], "evaluation/confusion_matrix.json"
+                        )
+                except Exception as e:
+                    logger.warning(f"Failed to log evaluation to MLflow: {e}")
 
             return {
                 "model_id": str(model_id),
@@ -412,7 +408,7 @@ class ModelEvaluator:
         ) as run:
             comparison_run_id = run.info.run_id
 
-            mlflow.log_param("comparison_date", datetime.now(timezone.utc)).isoformat()
+            mlflow.log_param("comparison_date", datetime.now(timezone.utc).isoformat())
 
             mlflow.log_param("models_compared", len(models_id))
 
