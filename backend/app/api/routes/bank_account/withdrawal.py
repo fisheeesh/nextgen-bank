@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Header, HTTPException, status
 from sqlmodel import select
 
+from ....auth.schema import RoleChoicesSchema
 from ....core.logging import get_logger
 from ....core.services.withdrawal_alert import send_withdrawal_alert
 from ....transactions.models import IdempotencyKey
@@ -42,6 +43,15 @@ async def create_withdrawal(
         description="Idempotency key for the withdrawal request"
     ),
 ):
+    if current_user.role != RoleChoicesSchema.TELLER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "status": "error",
+                "message": "Only tellers can process cash withdrawals",
+            },
+        )
+
     try:
         idempotency_key = validate_uuid4(idempotency_key)
         if not idempotency_key:
@@ -56,6 +66,7 @@ async def create_withdrawal(
         existing_key_result = await session.exec(
             select(IdempotencyKey).where(
                 IdempotencyKey.key == idempotency_key,
+                IdempotencyKey.user_id == current_user.id,
                 IdempotencyKey.endpoint == "/withdraw",
                 IdempotencyKey.expires_at > datetime.now(timezone.utc),
             )
@@ -66,7 +77,7 @@ async def create_withdrawal(
         if existing_key:
             return {
                 "status": "success",
-                "message": "Retrieved form cache",
+                "message": "Retrieved from cache",
                 "data": existing_key.response_body,
             }
 
@@ -75,6 +86,7 @@ async def create_withdrawal(
             amount=withdrawal_data.amount,
             username=withdrawal_data.username,
             description=withdrawal_data.description,
+            teller_id=current_user.id,
             session=session,
         )
 
@@ -108,7 +120,7 @@ async def create_withdrawal(
 
         idempotency_record = IdempotencyKey(
             key=idempotency_key,
-            user_id=user.id,
+            user_id=current_user.id,
             endpoint="/withdraw",
             response_code=status.HTTP_201_CREATED,
             response_body=response,

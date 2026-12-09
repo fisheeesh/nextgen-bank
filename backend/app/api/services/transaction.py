@@ -1,9 +1,12 @@
+import hashlib
+import hmac
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException, status
+from sqlalchemy.orm import selectinload
 from sqlmodel import any_, desc, func, or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -15,6 +18,7 @@ from ...bank_account.utils import calculate_conversion
 from ...core.ai.enums import AIReviewStatusEnum
 from ...core.ai.models import TransactionRiskScore
 from ...core.ai.service import TransactionAIService
+from ...core.celery_app import celery_app
 from ...core.config import settings
 from ...core.logging import get_logger
 from ...core.services.transfer_alert import send_transfer_alert
@@ -30,6 +34,47 @@ from ...transactions.utils import TransactionFailureReason, mark_transaction_fai
 
 logger = get_logger()
 
+TRANSFER_OTP_KEY = "transfer_otp"
+STATEMENT_OWNER_TTL_SECONDS = 7200
+
+
+def _hash_transfer_otp(reference: str, otp: str) -> str:
+    return hmac.new(
+        settings.SIGNING_KEY.encode(), f"{reference}:{otp}".encode(), hashlib.sha256
+    ).hexdigest()
+
+
+# * rows are locked in id order so two concurrent transfers between the same accounts cannot deadlock
+async def _lock_accounts(
+    session: AsyncSession, *account_ids: uuid.UUID | None
+) -> dict[uuid.UUID, BankAccount]:
+    ids = sorted({account_id for account_id in account_ids if account_id})
+    if not ids:
+        return {}
+
+    result = await session.exec(
+        select(BankAccount)
+        .where(BankAccount.id.in_(ids))  # type: ignore[attr-defined]
+        .order_by(BankAccount.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return {account.id: account for account in result.all()}
+
+
+def _flagged_response(risk_analysis: dict) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={
+            "status": "error",
+            "message": "This transaction has been flagged as potentially fraudulent. An account executive will review the transaction, before its either approved or rejected",
+            "risk_analysis": {
+                "risk_score": risk_analysis["risk_score"],
+                "risk_factors": risk_analysis["risk_factors"],
+            },
+        },
+    )
+
 
 # ? `*` enforces keyword only argumets meaning all parameters after this asterix must be passed with the keyword names
 async def process_deposit(
@@ -42,7 +87,10 @@ async def process_deposit(
 ) -> tuple[Transaction, BankAccount, User]:
     try:
         statement = (
-            select(BankAccount, User).join(User).where(BankAccount.id == account_id)
+            select(BankAccount, User)
+            .join(User)
+            .where(BankAccount.id == account_id)
+            .with_for_update(of=BankAccount)
         )
 
         result = await session.exec(statement)
@@ -66,7 +114,7 @@ async def process_deposit(
         # ? `hex`` converts uuid to string of hex digits, :8 -> get first 8 characters
         reference = f"DEP{uuid.uuid4().hex[:8].upper()}"
 
-        balance_before = Decimal(str(account.balance))
+        balance_before = account.balance
         balance_after = balance_before + amount
 
         transaction = Transaction(
@@ -75,30 +123,25 @@ async def process_deposit(
             reference=reference,
             transaction_type=TransactionTypeEnum.Deposit,
             transaction_category=TransactionCategoryEnum.Credit,
-            status=TransactionStatusEnum.Pending,
+            status=TransactionStatusEnum.Completed,
             balance_before=balance_before,
             balance_after=balance_after,
+            receiver_account_id=account.id,
             receiver_id=account_owner.id,
             processed_by=teller_id,
+            completed_at=datetime.now(timezone.utc),
             transaction_metadata={
-                "currency": account.currency,
+                "currency": account.currency.value,
                 "account_number": account.account_number,
             },
         )
         teller = await session.get(User, teller_id)
 
-        if teller:
-            if transaction.transaction_metadata is None:
-                transaction.transaction_metadata = {}
-
+        if teller and transaction.transaction_metadata is not None:
             transaction.transaction_metadata["teller_name"] = teller.full_name
-
             transaction.transaction_metadata["teller_email"] = teller.email
 
-        account.balance = float(balance_after)
-
-        transaction.status = TransactionStatusEnum.Completed
-        transaction.completed_at = datetime.now(timezone.utc)
+        account.balance = balance_after
 
         session.add(transaction)
         session.add(account)
@@ -119,7 +162,7 @@ async def process_deposit(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={
                 "status": "error",
-                "message": "Failed ot process deposit",
+                "message": "Failed to process deposit",
             },
         )
 
@@ -133,8 +176,14 @@ async def initiate_transfer(
     description: str,
     security_answer: str,
     session: AsyncSession,
-) -> tuple[Transaction, BankAccount, BankAccount, User, User]:
+) -> tuple[Transaction, BankAccount, BankAccount, User, User, str]:
     try:
+        if amount <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"status": "error", "message": "Amount must be greater than zero"},
+            )
+
         receiver_account_result = await session.exec(
             select(BankAccount).where(
                 BankAccount.account_number == receiver_account_number,
@@ -180,7 +229,7 @@ async def initiate_transfer(
                 detail={"status": "error", "message": "Sender account is not active"},
             )
 
-        if security_answer != sender.security_answer:
+        if not hmac.compare_digest(security_answer, sender.security_answer):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail={"status": "error", "message": "Incorrect security answer"},
@@ -206,10 +255,10 @@ async def initiate_transfer(
         if receiver_account.account_status != AccountStatusEnum.Active:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"status": "error", "message": "Receiver account is no active"},
+                detail={"status": "error", "message": "Receiver account is not active"},
             )
 
-        if Decimal(str(sender_account.balance)) < amount:
+        if sender_account.balance < amount:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"status": "error", "message": "Insufficient balance"},
@@ -226,6 +275,8 @@ async def initiate_transfer(
                 converted_amount = amount
                 exchange_rate = Decimal("1.0")
                 conversion_fee = Decimal("0")
+        except HTTPException:
+            raise
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -244,8 +295,8 @@ async def initiate_transfer(
             transaction_type=TransactionTypeEnum.Transfer,
             transaction_category=TransactionCategoryEnum.Debit,
             status=TransactionStatusEnum.Pending,
-            balance_before=Decimal(str(sender_account.balance)),
-            balance_after=Decimal(str(sender_account.balance)) - amount,
+            balance_before=sender_account.balance,
+            balance_after=sender_account.balance - amount,
             sender_account_id=sender_account.id,
             receiver_account_id=receiver_account.id,
             sender_id=sender.id,
@@ -270,31 +321,26 @@ async def initiate_transfer(
         # ! If transaction is flagged as high risk, block it
         if risk_analysis.get("needs_review", False):
             await ai_service.handle_flagged_transaction(transaction, risk_analysis)
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "status": "error",
-                    "message": "This transaction has been flagged as poptentially fraudulent. An account executive will reivew the transaction, before its either approved or rejected",
-                    "risk_analysis": {
-                        "risk_score": risk_analysis["risk_score"],
-                        "risk_factors": risk_analysis["risk_factors"],
-                    },
-                },
-            )
+            raise _flagged_response(risk_analysis)
 
+        # * the OTP is bound to this transfer and stored hashed, so a login OTP can never authorise it
         otp = generate_otp()
-
-        sender.otp = otp
-        sender.otp_expiry_time = datetime.now(timezone.utc) + timedelta(
-            minutes=settings.OTP_EXPIRATION_MINUTES
-        )
+        transaction.transaction_metadata = {
+            **(transaction.transaction_metadata or {}),
+            TRANSFER_OTP_KEY: {
+                "hash": _hash_transfer_otp(reference, otp),
+                "expires_at": (
+                    datetime.now(timezone.utc)
+                    + timedelta(minutes=settings.OTP_EXPIRATION_MINUTES)
+                ).isoformat(),
+            },
+        }
 
         session.add(transaction)
-        session.add(sender)
         await session.commit()
         await session.refresh(transaction)
 
-        return transaction, sender_account, receiver_account, sender, receiver
+        return transaction, sender_account, receiver_account, sender, receiver, otp
     except HTTPException:
         await session.rollback()
         raise
@@ -310,249 +356,195 @@ async def initiate_transfer(
         )
 
 
+async def _fail_transfer(
+    transaction: Transaction,
+    reason: TransactionFailureReason,
+    details: dict,
+    message: str,
+    session: AsyncSession,
+) -> None:
+    if transaction.transaction_metadata:
+        transaction.transaction_metadata.pop(TRANSFER_OTP_KEY, None)
+
+    await mark_transaction_failed(
+        transaction=transaction,
+        reason=reason,
+        details=details,
+        session=session,
+        error_message=message,
+    )
+
+
 async def complete_transfer(
     *,
     reference: str,
     otp: str,
+    sender_id: uuid.UUID,
     session: AsyncSession,
 ) -> tuple[Transaction, BankAccount, BankAccount, User, User]:
+    transaction: Transaction | None = None
     try:
-        stmt = select(Transaction).where(
-            Transaction.reference == reference,
-            Transaction.status == TransactionStatusEnum.Pending,
+        result = await session.exec(
+            select(Transaction)
+            .where(
+                Transaction.reference == reference,
+                Transaction.sender_id == sender_id,
+                Transaction.transaction_type == TransactionTypeEnum.Transfer,
+                Transaction.status == TransactionStatusEnum.Pending,
+            )
+            .with_for_update()
         )
-
-        result = await session.exec(stmt)
         transaction = result.first()
 
         if not transaction:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=status.HTTP_404_NOT_FOUND,
                 detail={"status": "error", "message": "Transfer not found"},
             )
 
-        sender_account = await session.get(BankAccount, transaction.sender_account_id)
-        receiver_account = await session.get(
-            BankAccount,
-            transaction.receiver_account_id,
+        otp_data = (transaction.transaction_metadata or {}).get(TRANSFER_OTP_KEY) or {}
+        expected_hash = otp_data.get("hash")
+
+        if not expected_hash or not hmac.compare_digest(
+            expected_hash, _hash_transfer_otp(reference, otp)
+        ):
+            await _fail_transfer(
+                transaction,
+                TransactionFailureReason.INVALID_OTP,
+                {},
+                "Invalid OTP",
+                session,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"status": "error", "message": "Invalid OTP"},
+            )
+
+        expires_at = otp_data.get("expires_at")
+
+        if not expires_at or datetime.now(timezone.utc) > datetime.fromisoformat(
+            expires_at
+        ):
+            await _fail_transfer(
+                transaction,
+                TransactionFailureReason.OTP_EXPIRED,
+                {
+                    "expiry_time": expires_at,
+                    "current_time": datetime.now(timezone.utc).isoformat(),
+                },
+                "OTP has expired",
+                session,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"status": "error", "message": "OTP has expired"},
+            )
+
+        accounts = await _lock_accounts(
+            session, transaction.sender_account_id, transaction.receiver_account_id
         )
+        sender_account = accounts.get(transaction.sender_account_id)  # type: ignore[arg-type]
+        receiver_account = accounts.get(transaction.receiver_account_id)  # type: ignore[arg-type]
         sender = await session.get(User, transaction.sender_id)
         receiver = await session.get(User, transaction.receiver_id)
 
-        if not all([sender_account, receiver_account, sender, receiver]):
-            await mark_transaction_failed(
-                transaction=transaction,
-                reason=TransactionFailureReason.INVALID_ACCOUNT,
-                details={
+        if not sender_account or not receiver_account or not sender or not receiver:
+            await _fail_transfer(
+                transaction,
+                TransactionFailureReason.INVALID_ACCOUNT,
+                {
                     "sender_account_found": bool(sender_account),
                     "receiver_account_found": bool(receiver_account),
                     "sender_found": bool(sender),
                     "receiver_found": bool(receiver),
                 },
-                session=session,
-                error_message="Account information not found",
+                "Account information not found",
+                session,
             )
-
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail={
-                    "status": "error",
-                    "message": "Account information not found",
-                },
+                detail={"status": "error", "message": "Account information not found"},
             )
 
-        if not sender or not sender.otp or sender.otp != otp:
-            await mark_transaction_failed(
-                transaction=transaction,
-                reason=TransactionFailureReason.INVALID_OTP,
-                details={"provided_otp": otp},
-                session=session,
-                error_message="Invalid OTP",
-            )
+        for label, account in (("sender", sender_account), ("receiver", receiver_account)):
+            if account.account_status != AccountStatusEnum.Active:
+                message = f"{label.capitalize()} account is no longer active"
+                await _fail_transfer(
+                    transaction,
+                    TransactionFailureReason.ACCOUNT_INACTIVE,
+                    {"account": label},
+                    message,
+                    session,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"status": "error", "message": message},
+                )
 
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail={
-                    "status": "error",
-                    "message": "Invalid OTP",
-                },
-            )
-
-        if (
-            not sender.otp_expiry_time
-            or datetime.now(timezone.utc) > sender.otp_expiry_time
-        ):
-            await mark_transaction_failed(
-                transaction=transaction,
-                reason=TransactionFailureReason.OTP_EXPIRED,
-                details={
-                    "expiry_time": sender.otp_expiry_time.isoformat()
-                    if sender.otp_expiry_time
-                    else None,
-                    "current_time": datetime.now(timezone.utc).isoformat(),
-                },
-                session=session,
-                error_message="OTP has expired",
-            )
-
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail={
-                    "status": "error",
-                    "message": "OTP has expired",
-                },
-            )
-
-        if sender_account and sender_account.account_status != AccountStatusEnum.Active:
-            await mark_transaction_failed(
-                transaction=transaction,
-                reason=TransactionFailureReason.ACCOUNT_INACTIVE,
-                details={"account": "sender"},
-                session=session,
-                error_message="Sender account is no longer active",
-            )
-
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "status": "error",
-                    "message": "Sender account is no longer active",
-                },
-            )
-
-        if (
-            receiver_account
-            and receiver_account.account_status != AccountStatusEnum.Active
-        ):
-            await mark_transaction_failed(
-                transaction=transaction,
-                reason=TransactionFailureReason.ACCOUNT_INACTIVE,
-                details={"account": "receiver"},
-                session=session,
-                error_message="Receiver account is no longer active",
-            )
-
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "status": "error",
-                    "message": "Receiver account is no longer active",
-                },
-            )
-
-        if not sender_account:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={
-                    "status": "error",
-                    "message": "Sender account not found",
-                },
-            )
-
-        if Decimal(str(sender_account.balance)) < transaction.amount:
-            await mark_transaction_failed(
-                transaction=transaction,
-                reason=TransactionFailureReason.INSUFFICIENT_BALANCE,
-                details={
+        if sender_account.balance < transaction.amount:
+            await _fail_transfer(
+                transaction,
+                TransactionFailureReason.INSUFFICIENT_BALANCE,
+                {
                     "required_amount": str(transaction.amount),
                     "available_balance": str(sender_account.balance),
-                    "shortfall": str(
-                        transaction.amount - Decimal(str(sender_account.balance))
-                    ),
+                    "shortfall": str(transaction.amount - sender_account.balance),
                 },
-                session=session,
-                error_message="Insufficient balance",
+                "Insufficient balance",
+                session,
             )
-
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "status": "error",
-                    "message": "Insufficient balance",
-                },
+                detail={"status": "error", "message": "Insufficient balance"},
             )
 
-        if not transaction.transaction_metadata:
-            await mark_transaction_failed(
-                transaction=transaction,
-                reason=TransactionFailureReason.SYSTEM_ERROR,
-                details={"error": "Missing transaction metadata"},
-                session=session,
-                error_message="System error: Missing transaction metadata",
+        converted_amount = Decimal(
+            (transaction.transaction_metadata or {}).get(
+                "converted_amount", str(transaction.amount)
             )
-
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "status": "error",
-                    "message": "System error: Missing transaction metadata",
-                },
-            )
-
-        if not transaction.transaction_metadata:
-            raise ValueError("Transaction metadata is missing")
-
-        converted_amount = Decimal(transaction.transaction_metadata["converted_amount"])
-
-        sender_account.balance = float(
-            Decimal(str(sender_account.balance)) - transaction.amount
         )
 
-        if not receiver_account:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={
-                    "status": "error",
-                    "message": "Receiver account not found",
-                },
-            )
-
-        receiver_account.balance = float(
-            Decimal(str(receiver_account.balance)) + converted_amount
-        )
+        transaction.balance_before = sender_account.balance
+        sender_account.balance = sender_account.balance - transaction.amount
+        receiver_account.balance = receiver_account.balance + converted_amount
+        transaction.balance_after = sender_account.balance
 
         transaction.status = TransactionStatusEnum.Completed
         transaction.completed_at = datetime.now(timezone.utc)
-
-        sender.otp = ""
-        sender.otp_expiry_time = None
+        if transaction.transaction_metadata:
+            transaction.transaction_metadata.pop(TRANSFER_OTP_KEY, None)
 
         session.add(transaction)
         session.add(sender_account)
         session.add(receiver_account)
-        session.add(sender)
         await session.commit()
 
         await session.refresh(transaction)
         await session.refresh(sender_account)
         await session.refresh(receiver_account)
-        await session.refresh(sender)
-        await session.refresh(receiver)
-
-        if not receiver:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"status": "error", "message": "Receiver not found"},
-            )
 
         return transaction, sender_account, receiver_account, sender, receiver
     except HTTPException:
         await session.rollback()
         raise
     except Exception as e:
-        if transaction:
-            await mark_transaction_failed(
-                transaction=transaction,
-                reason=TransactionFailureReason.SYSTEM_ERROR,
-                details={"error": str(e)},
-                session=session,
-                error_message="A system error occured",
-            )
         await session.rollback()
         logger.error(f"Failed to complete transfer: {e}")
+        if transaction:
+            try:
+                await session.refresh(transaction)
+                await _fail_transfer(
+                    transaction,
+                    TransactionFailureReason.SYSTEM_ERROR,
+                    {"error": str(e)},
+                    "A system error occurred",
+                    session,
+                )
+            except Exception as mark_error:
+                logger.error(f"Failed to mark transfer as failed: {mark_error}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"status": "error", "message": "Failed to complete the transer"},
+            detail={"status": "error", "message": "Failed to complete the transfer"},
         )
 
 
@@ -562,9 +554,16 @@ async def process_withdrawal(
     amount: Decimal,
     username: str,
     description: str,
+    teller_id: uuid.UUID,
     session: AsyncSession,
 ) -> tuple[Transaction, BankAccount, User]:
     try:
+        if amount <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"status": "error", "message": "Amount must be greater than zero"},
+            )
+
         statement = (
             select(BankAccount, User)
             .join(User)
@@ -590,7 +589,7 @@ async def process_withdrawal(
                 detail={"status": "error", "message": "Account is not active"},
             )
 
-        if Decimal(str(account.balance)) < amount:
+        if account.balance < amount:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"status": "error", "message": "Insufficient balance"},
@@ -598,22 +597,18 @@ async def process_withdrawal(
 
         reference = f"WTH{uuid.uuid4().hex[:8].upper()}"
 
-        balance_before = Decimal(str(account.balance))
-
-        balance_after = balance_before - amount
-
         transaction = Transaction(
             amount=amount,
             description=description,
             reference=reference,
             transaction_type=TransactionTypeEnum.Withdrawal,
             transaction_category=TransactionCategoryEnum.Debit,
-            status=TransactionStatusEnum.Completed,
-            balance_before=balance_before,
-            balance_after=balance_after,
+            status=TransactionStatusEnum.Pending,
+            balance_before=account.balance,
+            balance_after=account.balance - amount,
             sender_account_id=account.id,
             sender_id=user.id,
-            completed_at=datetime.now(timezone.utc),
+            processed_by=teller_id,
             transaction_metadata={
                 "currency": account.currency.value,
                 "account_number": account.account_number,
@@ -631,29 +626,37 @@ async def process_withdrawal(
         # ! If transaction is flagged as high risk, block it
         if risk_analysis.get("needs_review", False):
             await ai_service.handle_flagged_transaction(transaction, risk_analysis)
+            raise _flagged_response(risk_analysis)
+
+        locked_account = (await _lock_accounts(session, account.id)).get(account.id)
+
+        if not locked_account or locked_account.balance < amount:
+            await mark_transaction_failed(
+                transaction=transaction,
+                reason=TransactionFailureReason.INSUFFICIENT_BALANCE,
+                details={"required_amount": str(amount)},
+                session=session,
+                error_message="Insufficient balance",
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "status": "error",
-                    "message": "This transaction has been flagged as poptentially fraudulent. An account executive will reivew the transaction, before its either approved or rejected",
-                    "risk_analysis": {
-                        "risk_score": risk_analysis["risk_score"],
-                        "risk_factors": risk_analysis["risk_factors"],
-                    },
-                },
+                detail={"status": "error", "message": "Insufficient balance"},
             )
 
+        transaction.balance_before = locked_account.balance
+        locked_account.balance = locked_account.balance - amount
+        transaction.balance_after = locked_account.balance
         transaction.status = TransactionStatusEnum.Completed
         transaction.completed_at = datetime.now(timezone.utc)
 
-        account.balance = float(balance_after)
-
-        session.add(account)
+        session.add(locked_account)
+        session.add(transaction)
         await session.commit()
 
-        await session.refresh(account)
+        await session.refresh(transaction)
+        await session.refresh(locked_account)
 
-        return transaction, account, user
+        return transaction, locked_account, user
     except HTTPException:
         await session.rollback()
         raise
@@ -681,7 +684,7 @@ async def get_user_transactions(
     transaction_status: TransactionStatusEnum | None = None,
     min_amount: Decimal | None = None,
     max_amount: Decimal | None = None,
-) -> tuple[list[Transaction], int]:
+) -> tuple[list[tuple[Transaction, dict[str, str | None]]], int]:
     try:
         account_stmt = select(BankAccount.id).where(BankAccount.user_id == user_id)
         result = await session.exec(account_stmt)
@@ -724,47 +727,47 @@ async def get_user_transactions(
         if max_amount is not None:
             base_query = base_query.where(Transaction.amount <= max_amount)
 
-        base_query = base_query.order_by(desc(Transaction.created_at))
-
         count_query = select(func.count()).select_from(base_query.subquery())
 
         total = await session.exec(count_query)
         total_count = total.first() or 0
 
-        transactions = await session.exec(base_query.offset(skip).limit(limit))
+        page_query = (
+            base_query.order_by(desc(Transaction.created_at))
+            .offset(skip)
+            .limit(limit)
+            .options(
+                selectinload(Transaction.sender),  # type: ignore[arg-type]
+                selectinload(Transaction.receiver),  # type: ignore[arg-type]
+                selectinload(Transaction.sender_account),  # type: ignore[arg-type]
+                selectinload(Transaction.receiver_account),  # type: ignore[arg-type]
+            )
+        )
 
-        transaction_list = list(transactions.all())
+        transactions = await session.exec(page_query)
 
-        for transaction in transaction_list:
-            await session.refresh(
-                transaction,
-                ["sender", "receiver", "sender_account", "receiver_account"],
+        items: list[tuple[Transaction, dict[str, str | None]]] = []
+
+        for transaction in transactions.all():
+            is_outgoing = transaction.sender_id == user_id
+            party = transaction.receiver if is_outgoing else transaction.sender
+            party_account = (
+                transaction.receiver_account if is_outgoing else transaction.sender_account
             )
 
-            if not transaction.transaction_metadata:
-                transaction.transaction_metadata = {}
+            items.append(
+                (
+                    transaction,
+                    {
+                        "counterparty_name": party.full_name if party else None,
+                        "counterparty_account": (
+                            party_account.account_number if party_account else None
+                        ),
+                    },
+                )
+            )
 
-            if transaction.sender_id == user_id:
-                if transaction.receiver:
-                    transaction.transaction_metadata["counterparty_name"] = (
-                        transaction.receiver.full_name
-                    )
-
-                if transaction.receiver_account:
-                    transaction.transaction_metadata["counterparty_account"] = (
-                        transaction.receiver_account.account_number
-                    )
-            else:
-                if transaction.sender:
-                    transaction.transaction_metadata["countrperty_name"] = (
-                        transaction.sender.full_name
-                    )
-                if transaction.sender_account:
-                    transaction.transaction_metadata["counterparty)account"] = (
-                        transaction.sender_account.account_number
-                    )
-
-        return transaction_list, total_count
+        return items, total_count
     except Exception as e:
         logger.error(f"Error fetching user transactions: {e}")
         raise HTTPException(

@@ -127,12 +127,12 @@ class TransactionFilterParmasSchema(SQLModel):
     start_date: datetime | None = Query(
         default=None,
         description="Filter transaction from this date(inclusive)",
-        example="2026-01-01T00:00:00Z",
+        examples=["2026-01-01T00:00:00Z"],
     )
     end_date: datetime | None = Query(
         default=None,
         description="Filter transaction until thsi date(inclusive)",
-        example="2026-12-01T00:00:00Z",
+        examples=["2026-12-01T00:00:00Z"],
     )
     transaction_type: TransactionTypeEnum | None = Query(
         default=None, description="Filter by transaction type"

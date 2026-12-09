@@ -40,7 +40,7 @@ async def get_transaction_history(
                 },
             )
 
-        transactions, total_count = await get_user_transactions(
+        items, total_count = await get_user_transactions(
             user_id=current_user.id,
             session=session,
             skip=skip,
@@ -56,7 +56,7 @@ async def get_transaction_history(
 
         transaction_responses = []
 
-        for txn in transactions:
+        for txn, counterparty in items:
             metadata = txn.transaction_metadata or {}
 
             response = TransactionHistoryResponseSchema(
@@ -73,8 +73,8 @@ async def get_transaction_history(
                 converted_amount=metadata.get("converted_amount"),
                 from_currency=metadata.get("from_currency"),
                 to_currency=metadata.get("to_currency"),
-                counterparty_name=metadata.get("counterparty_name"),
-                counterparty_account=metadata.get("counterparty_account"),
+                counterparty_name=counterparty["counterparty_name"],
+                counterparty_account=counterparty["counterparty_account"],
             )
 
             transaction_responses.append(response)

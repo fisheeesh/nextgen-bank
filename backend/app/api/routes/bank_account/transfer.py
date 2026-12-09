@@ -85,6 +85,7 @@ async def initiate_money_transfer(
             receiver_account,
             sender,
             receiver,
+            otp,
         ) = await initiate_transfer(
             sender_id=current_user.id,
             sender_account_id=transfer_data.sender_account_id,
@@ -96,7 +97,7 @@ async def initiate_money_transfer(
         )
 
         try:
-            await send_transfer_otp_email(sender.email, sender.otp)
+            await send_transfer_otp_email(sender.email, otp)
         except Exception as e:
             logger.error(f"Failed to send OTP email: {e}")
 
@@ -168,6 +169,7 @@ async def complete_money_transfer(
         ) = await complete_transfer(
             reference=verification_data.transfer_reference,
             otp=verification_data.otp,
+            sender_id=current_user.id,
             session=session,
         )
 

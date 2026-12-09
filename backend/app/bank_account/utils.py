@@ -119,21 +119,31 @@ EXCHANGE_RATES = {
         "EUR": Decimal("0.93"),
         "GBP": Decimal("0.79"),
         "KES": Decimal("163.50"),
+        "THB": Decimal("35.50"),
     },
     "EUR": {
         "USD": Decimal("1.08"),
         "GBP": Decimal("0.75"),
         "KES": Decimal("176.23"),
+        "THB": Decimal("38.30"),
     },
     "GBP": {
         "USD": Decimal("1.26"),
         "EUR": Decimal("1.17"),
         "KES": Decimal("205.70"),
+        "THB": Decimal("44.90"),
     },
     "KES": {
         "USD": Decimal("0.0061"),
         "GBP": Decimal("0.0049"),
         "EUR": Decimal("0.0057"),
+        "THB": Decimal("0.2170"),
+    },
+    "THB": {
+        "USD": Decimal("0.0282"),
+        "EUR": Decimal("0.0261"),
+        "GBP": Decimal("0.0223"),
+        "KES": Decimal("4.6100"),
     },
 }
 
@@ -145,7 +155,7 @@ def get_exchange_rate(
     to_currency: AccountCurrencyEnum,
 ) -> Decimal:
     if from_currency == to_currency:
-        return Decimal("1,0")
+        return Decimal("1.0")
 
     try:
         rate = EXCHANGE_RATES[from_currency.value][to_currency.value]
