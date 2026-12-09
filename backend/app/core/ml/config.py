@@ -13,6 +13,7 @@ class MLSettings(BaseSettings):
     MLFLOW_TRACKING_URI: str = os.environ.get(
         "MLFLOW_TRACKING_URI", "http://mlflow:4000"
     )
+    MLFLOW_UI_URL: str = os.environ.get("MLFLOW_UI_URL", "http://localhost:4000")
     MLFLOW_EXPERIMENT_NAME: str = "fraud_detection"
     MLFLOW_MODEL_REGISTRY_NAME: str = "fraud_detection_models"
     MODEL_STORAGE_PATH: str = str(ML_DATA_DIR / "models")

@@ -130,7 +130,7 @@ async def train_model_with_defaults(session: SessionDep):
     return TrainingResponse(
         model=None,
         metrics=None,
-        mlflow_ui_url="http://mlflow.localhost/",
+        mlflow_ui_url=ml_settings.MLFLOW_UI_URL,
         task_id=task.id,
         status="training_started",
         message="Model training started in the background with default settings",
@@ -152,7 +152,7 @@ async def train_model(request: TrainingRequest, session: SessionDep):
         return TrainingResponse(
             model=None,
             metrics=None,
-            mlflow_ui_url="http://mlflow.localhost/",
+            mlflow_ui_url=ml_settings.MLFLOW_UI_URL,
             task_id=task.id,
             status="training_started",
             message="Model training started in the background. Check task status for updates.",
@@ -171,7 +171,7 @@ async def train_model(request: TrainingRequest, session: SessionDep):
         return TrainingResponse(
             model=model_to_response(model_record),
             metrics=metrics,
-            mlflow_ui_url="http://mlflow.localhost/experiments/{trainer.experiment_id}",
+            mlflow_ui_url=f"{ml_settings.MLFLOW_UI_URL}/#/experiments/{trainer.experiment_id}",
             status="success",
             message="Model trained successfully",
         )
@@ -263,7 +263,7 @@ async def get_ml_status(session: SessionDep) -> dict:
             else None
         ),
         "model_counts": status_counts,
-        "mlflow_url": "http://mlflow.localhost/",
+        "mlflow_url": ml_settings.MLFLOW_UI_URL,
     }
 
 
@@ -288,7 +288,7 @@ async def evaluate_model(request: EvaluationRequest, session: SessionDep):
         return {
             "model_id": request.model_id,
             "metrics": results,
-            "mlflow_ui_url": f"http://mlflow.localhost/experiments/{evaluator.experiment_id}",
+            "mlflow_ui_url": f"{ml_settings.MLFLOW_UI_URL}/#/experiments/{evaluator.experiment_id}",
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error evaluating model: {str(e)}")
@@ -312,7 +312,7 @@ async def deploy_model(request: DeploymentRequest, session: SessionDep):
             "model": model_to_response(model),
             "status": "deployed",
             "message": f"Model {request.model_id} deployed successfully",
-            "mlflow_ui_url": f"http://mlflow.localhost/models/{ml_settings.MLFLOW_MODEL_REGISTRY_NAME}",
+            "mlflow_ui_url": f"{ml_settings.MLFLOW_UI_URL}/#/models/{ml_settings.MLFLOW_MODEL_REGISTRY_NAME}",
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error deploying model: {str(e)}")
