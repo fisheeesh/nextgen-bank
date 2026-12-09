@@ -1,38 +1,54 @@
-build:
-	docker compose -f local.yml up --build -d --remove-orphans
+COMPOSE = docker compose -f local.yml
 
-up:
-	docker compose -f local.yml up -d
+.PHONY: network env build up down down-v logs config makemigrations migrate seed-db history current downgrade inspect-network psql train
 
-down-v:
-	docker compose -f local.yml down -v
+network:
+	docker network inspect nextgen_local_nw >/dev/null 2>&1 || docker network create nextgen_local_nw
+
+env:
+	test -f .envs/.env.local || cp .envs/.env.example .envs/.env.local
+
+build: network env
+	$(COMPOSE) up --build -d --remove-orphans
+
+up: network env
+	$(COMPOSE) up -d
 
 down:
-	docker compose -f local.yml down
+	$(COMPOSE) down
 
-nextgen-config:
-	docker compose -f local.yml config
+down-v:
+	$(COMPOSE) down -v
+
+logs:
+	$(COMPOSE) logs -f $(service)
+
+config:
+	$(COMPOSE) config
 
 makemigrations:
-	docker compose -f local.yml exec -it api alembic revision --autogenerate -m "$(name)"
+	$(COMPOSE) exec -it api alembic revision --autogenerate -m "$(name)"
 
 migrate:
-	docker compose -f local.yml exec -it api alembic upgrade head
+	$(COMPOSE) exec -it api alembic upgrade head
 
 seed-db:
-	docker compose -f local.yml exec api env PYTHONPATH=/src/backend python -m app.core.management.commands.seed_db
+	$(COMPOSE) exec api python -m app.core.management.commands.seed_db
 
 history:
-	docker compose -f local.yml exec -it api alembic history
+	$(COMPOSE) exec -it api alembic history
 
 current:
-	docker compose -f local.yml exec -it api alembic current
+	$(COMPOSE) exec -it api alembic current
 
 downgrade:
-	docker compose -f local.yml exec -it api alembic downgrade $(version)
+	$(COMPOSE) exec -it api alembic downgrade $(version)
 
 inspect-network:
 	docker network inspect nextgen_local_nw
 
 psql:
-	docker compose -f local.yml exec -it postgres psql -U fisheeesh -d nextgen
+	$(COMPOSE) exec -it postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
+
+train:
+	$(COMPOSE) exec celeryworker celery -A app.core.celery_app call train_fraud_detection_model --queue ml_tasks
