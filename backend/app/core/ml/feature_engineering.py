@@ -9,11 +9,26 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from ...bank_account.models import BankAccount
+from ...core.ai.enums import AIReviewStatusEnum
 from ...core.ai.models import TransactionRiskScore
 from ...core.logging import get_logger
 from ...transactions.models import Transaction
 
 logger = get_logger()
+
+NON_FEATURE_COLUMNS = {"transaction_id", "is_fraud"}
+
+
+# * training and inference share this so a category becomes the same `<column>_<value>` flag in both
+def encode_features(df: pd.DataFrame) -> pd.DataFrame:
+    categorical = [
+        col
+        for col in df.columns
+        if col not in NON_FEATURE_COLUMNS and df[col].dtype == object
+    ]
+    if categorical:
+        df = pd.get_dummies(df, columns=categorical, dtype=int)
+    return df.loc[:, ~df.columns.duplicated()].fillna(0)
 
 
 class FeatureExtractor:
@@ -60,7 +75,6 @@ class FeatureExtractor:
 
         if currency_value:
             features["currency"] = currency_value
-            features[f"currency_{currency_value}"] = 1
 
         if "converted_amount" in metadata:
             features["is_currency_conversion"] = 1
@@ -77,7 +91,7 @@ class FeatureExtractor:
         return features
 
     async def _extract_account_features(
-        self, account_id: UUID, is_sender: bool
+        self, account_id: UUID, is_sender: bool, as_of: datetime
     ) -> dict[str, Any]:
         prefix = "sender" if is_sender else "receiver"
 
@@ -88,33 +102,34 @@ class FeatureExtractor:
 
         features = {
             f"{prefix}_account_balance": float(account.balance),
-            f"{prefix}_account_age_days": (
-                datetime.now(account.created_at.tzinfo) - account.created_at
-            ).days,
+            f"{prefix}_account_age_days": (as_of - account.created_at).days,
         }
 
         if hasattr(account, "account_status") and account.account_status:
             features[f"{prefix}_account_status_{account.account_status.value}"] = 1
 
+        # ! only history before the transaction counts, otherwise training rows leak future activity
         if is_sender:
             stmt = select(Transaction).where(
-                Transaction.sender_account_id == account_id
+                Transaction.sender_account_id == account_id,
+                Transaction.created_at < as_of,
             )
         else:
             stmt = select(Transaction).where(
-                Transaction.receiver_account_id == account_id
+                Transaction.receiver_account_id == account_id,
+                Transaction.created_at < as_of,
             )
 
         result = await self.session.exec(stmt)
 
         transactions = result.all()
 
-        features[f"{prefix}_transction_count"] = len(transactions)
+        features[f"{prefix}_transaction_count"] = len(transactions)
 
         if transactions:
             amounts = [float(t.amount) for t in transactions]
 
-            features[f"{prefix}_avg_transactoin_amount"] = np.mean(amounts)
+            features[f"{prefix}_avg_transaction_amount"] = float(np.mean(amounts))
 
             if len(transactions) > 1:
                 features[f"{prefix}_std_transaction_amount"] = float(np.std(amounts))
@@ -167,7 +182,7 @@ class FeatureExtractor:
 
         for tx_type in set(tx_types):
             count = tx_types.count(tx_type)
-            features[f"user_tx_type_{tx_type}_raito"] = count / len(transactions)
+            features[f"user_tx_type_{tx_type}_ratio"] = count / len(transactions)
 
         return features
 
@@ -211,7 +226,7 @@ class FeatureExtractor:
         return features
 
     async def extract_features_for_transaction(
-        self, transaction: Transaction, mlflow_run_id: str | None = None
+        self, transaction: Transaction
     ) -> dict[str, Any]:
         try:
             features = {
@@ -220,15 +235,13 @@ class FeatureExtractor:
                 "transaction_category": transaction.transaction_category.value,
             }
 
-            features[f"tx_type_{transaction.transaction_type.value}"] = 1
-            features[f"tx_category_{transaction.transaction_category.value}"] = 1
-
             features.update(self._extract_time_features(transaction))
 
             if transaction.sender_account_id:
                 account_features = await self._extract_account_features(
                     transaction.sender_account_id,
                     is_sender=True,
+                    as_of=transaction.created_at,
                 )
                 features.update(account_features)
 
@@ -236,6 +249,7 @@ class FeatureExtractor:
                 account_features = await self._extract_account_features(
                     transaction.receiver_account_id,
                     is_sender=False,
+                    as_of=transaction.created_at,
                 )
                 features.update(account_features)
 
@@ -257,25 +271,6 @@ class FeatureExtractor:
                 )
                 features.update(metadata_features)
 
-            if mlflow_run_id:
-                tx_id_short = str(transaction.id)[-8:]
-
-                try:
-                    with mlflow.start_run(run_id=mlflow_run_id):
-                        mlflow.log_metric(
-                            f"tx_{tx_id_short}_feature_count", len(features)
-                        )
-                        mlflow.log_metric(
-                            f"tx_{tx_id_short}_amount", features.get("amount", 0)
-                        )
-                        mlflow.log_metric(
-                            f"tx_{tx_id_short}_hour", features.get("hour_of_day", 0)
-                        )
-                        mlflow.log_param(f"processed_tx_{tx_id_short}", 1)
-                except Exception as mlflow_error:
-                    logger.warning(
-                        f"MLflow logging error for transaction {tx_id_short}:{mlflow_error}"
-                    )
             return features
         except Exception as e:
             logger.error(f"Error extracting features: {e}")
@@ -291,9 +286,8 @@ async def prepare_training_dataset(
     session: AsyncSession,
     start_date: datetime,
     end_date: datetime,
-    mlflow_run_id: str | None = None,
 ) -> pd.DataFrame:
-    logger.info(f"Preparing training dataset form {start_date} to {end_date}")
+    logger.info(f"Preparing training dataset from {start_date} to {end_date}")
 
     stmt = select(Transaction).where(
         Transaction.created_at >= start_date, Transaction.created_at <= end_date
@@ -304,109 +298,52 @@ async def prepare_training_dataset(
 
     logger.info(f"Found {len(transactions)} transactions for feature extraction")
 
-    active_run = mlflow.active_run()
-
-    if (
-        mlflow_run_id
-        and active_run is not None
-        and active_run.info.run_id != mlflow_run_id
-    ):
-        logger.info("Ending existing MLflow run befoer starting a new one")
-        mlflow.end_run()
+    confirmed_result = await session.exec(
+        select(TransactionRiskScore.transaction_id).where(
+            TransactionRiskScore.is_confirmed_fraud == True,  # noqa: E712
+        )
+    )
+    confirmed_fraud_ids = set(confirmed_result.all())
 
     feature_extractor = FeatureExtractor(session)
 
     all_features = []
 
     for tx in transactions:
-        features = await feature_extractor.extract_features_for_transaction(
-            tx, mlflow_run_id
-        )
+        features = await feature_extractor.extract_features_for_transaction(tx)
 
         features["transaction_id"] = str(tx.id)
 
-        is_fraud = 0
+        review = (tx.transaction_metadata or {}).get("fraud_review") or {}
 
-        if tx.transaction_metadata and "fraud_review" in tx.transaction_metadata:
-            if tx.transaction_metadata["fraud_review"].get["is_fraud", False]:
-                is_fraud = 1
+        is_fraud = (
+            bool(review.get("is_fraud", False))
+            or tx.ai_review_status == AIReviewStatusEnum.CONFIRMED_FRAUD
+            or tx.id in confirmed_fraud_ids
+        )
 
-        if tx.ai_review_status and tx.ai_review_status == "confirmed_fraud":
-            is_fraud = 1
-
-        if is_fraud == 0:
-            risk_stmt = select(TransactionRiskScore).where(
-                TransactionRiskScore.transaction_id == tx.id,
-                TransactionRiskScore.is_confirmed_fraud == True,  # noqa: E712
-            )
-
-            risk_result = await session.exec(risk_stmt)
-            risk_score = risk_result.first()
-
-            if risk_score:
-                is_fraud = 1
-
-        features["is_fraud"] = is_fraud
+        features["is_fraud"] = int(is_fraud)
         all_features.append(features)
 
     if not all_features:
         logger.warning("No features extracted, returning empty dataframe")
         return pd.DataFrame()
 
-    df = pd.DataFrame(all_features)
+    df = encode_features(pd.DataFrame(all_features))
 
-    if mlflow_run_id:
+    if mlflow.active_run():
         try:
-            active_run = mlflow.active_run()
-
-            in_correct_run = active_run and active_run.info.run_id == mlflow_run_id
-
-            with mlflow.start_run(
-                run_id=mlflow_run_id if not in_correct_run else None,
-                nested=True if in_correct_run else False,
-            ):
-                mlflow.log_param("dataset_rows", len(df))
-                mlflow.log_param("dataset_columns", len(df.columns))
-                mlflow.log_param("fraud_ratio", df["is_fraud"].mean())
-                mlflow.log_param("feature_count", len(df.columns) - 2)
-
-                columns_sample = df.columns.tolist()[:50]
-
-                mlflow.log_param("columns_sample", columns_sample)
-                mlflow.log_metric("fraud_count", df["is_fraud"].sum())
-                mlflow.log_metric("legitimate_count", len(df) - df["is_fraud"].sum())
+            mlflow.log_params(
+                {
+                    "dataset_rows": len(df),
+                    "dataset_columns": len(df.columns),
+                    "feature_count": len(df.columns) - len(NON_FEATURE_COLUMNS),
+                }
+            )
+            mlflow.log_metric("fraud_count", int(df["is_fraud"].sum()))
+            mlflow.log_metric("legitimate_count", int(len(df) - df["is_fraud"].sum()))
         except Exception as e:
-            logger.error(f"Error logging to MLflow: {e}")
-
-            if mlflow.active_run():
-                mlflow.end_run()
-
-    string_columns = []
-
-    for col in df.columns:
-        if col not in ["transction_id", "is_fraud"]:
-            if df[col].dtype == object:
-                try:
-                    pd.to_numeric(df[col])
-                except Exception:
-                    string_columns.append(col)
-            elif any(
-                keyword in col for keyword in ["status", "type", "category", "currency"]
-            ):
-                string_columns.append(col)
-
-    if string_columns:
-        df = pd.get_dummies(df, columns=string_columns, drop_first=True)
-
-    for col in df.select_dtypes(include=["object"]).columns:
-        if col != "transaction.id":
-            try:
-                df[col] = df[col].astype(str).astype("category")
-            except Exception:
-                logger.warning(f"Dropping column {col} as it can't be properly encoded")
-                df = df.drop(columns=[col])
-
-    df = df.fillna(0)
+            logger.warning(f"Error logging dataset stats to MLflow: {e}")
 
     logger.info(f"Prepared dataset with {df.shape[0]} rows, {df.shape[1]} columns")
 
