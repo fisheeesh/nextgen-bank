@@ -42,4 +42,4 @@ def send_email_task(
         return True
     except Exception as e:
         logger.error(f"Failed to send email to {recipients}: Error: {str(e)}")
-        return False
+        raise

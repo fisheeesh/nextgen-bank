@@ -14,9 +14,9 @@ if settings.ENVIRONMENT == "production":
         MAIL_USERNAME=settings.MAILGUN_SMTP_USERNAME,
         MAIL_PASSWORD=SecretStr(settings.MAILGUN_SMTP_PASSWORD),
         MAIL_SSL_TLS=False,
-        MAIL_STARTTLS=False,
-        USE_CREDENTIALS=False,
-        VALIDATE_CERTS=False,
+        MAIL_STARTTLS=True,
+        USE_CREDENTIALS=True,
+        VALIDATE_CERTS=True,
         TEMPLATE_FOLDER=TEMPLATES_DIR,
     )
 else:
