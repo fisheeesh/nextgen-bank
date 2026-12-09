@@ -1,4 +1,4 @@
-<img src="docs/assets/banner.png" alt="NextGen Bank: modern banking API, every transfer scored by AI before it moves" width="100%" />
+<img src="docs/assets/banner.png" alt="NextGen Bank: Banking API with AI fraud detection" width="100%" />
 
 # NextGen Bank
 
@@ -81,8 +81,6 @@ The rule-based scorer that came before the model is still in [`transaction_analy
 ## Architecture
 
 ![NextGen Bank architecture](docs/architecture/nextgen-bank-architecture.png)
-
-The diagram source is [`nextgen-bank-architecture.excalidraw`](docs/architecture/nextgen-bank-architecture.excalidraw). Open it at [excalidraw.com](https://excalidraw.com) to edit it.
 
 | Component | Role |
 | --- | --- |
@@ -385,5 +383,3 @@ All settings come from environment variables:
 | Scalar API reference | MLflow training run | Transfer OTP in Mailpit |
 | --- | --- | --- |
 | ![Scalar API reference](docs/screenshots/scalar-api-docs.png) | ![MLflow training run](docs/screenshots/mlflow-training-run.png) | ![Transfer OTP email](docs/screenshots/mailpit-transfer-otp.png) |
-
-The banner is a snapshot of the share image in [`docs/assets/og.png`](docs/assets/og.png), built from [`docs/assets/og/card.html`](docs/assets/og/card.html). Regenerate it after changing that image.
