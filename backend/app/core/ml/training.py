@@ -16,7 +16,7 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 from sklearn.model_selection import train_test_split
-from sqlmodel import select
+from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from ..logging import get_logger
@@ -96,59 +96,41 @@ class ModelTrainer:
         self,
         X_train: pd.DataFrame,
         y_train: pd.Series,
-        hyperparams: Dict[str, Any] | None = None,
-        run_id: str | None = None,
-    ) -> Tuple[GradientBoostingClassifier, Dict[str, Any]]:
-        if hyperparams is None:
-            hyperparams = ml_settings.DEFAULT_GRADIENT_BOOSTING_PARAMS.copy()
-        else:
-            hyperparams = hyperparams.copy()
+        hyperparams: Dict[str, Any],
+    ) -> Tuple[GradientBoostingClassifier, str]:
+        mlflow.log_params(hyperparams)
 
-        hyperparams = normalize_gradient_boosting_params(hyperparams)
+        model = GradientBoostingClassifier(**hyperparams)
+        model.fit(X_train, y_train)
 
-        nested_run = None
-        try:
-            if run_id:
-                nested_run = mlflow.start_run(run_id=run_id, nested=True)
-            else:
-                nested_run = mlflow.start_run(
-                    experiment_id=self.experiment_id, nested=True
-                )
+        model_info = mlflow.sklearn.log_model(
+            model,
+            name="model",
+            registered_model_name=ml_settings.MLFLOW_MODEL_REGISTRY_NAME,
+            input_example=X_train.head(1),
+        )
 
-            mlflow.log_params(hyperparams)
+        importance_file, importance_dict = self._get_feature_importance(
+            model, X_train.columns
+        )
 
-            model = GradientBoostingClassifier(**hyperparams)
-
-            model.fit(X_train, y_train)
-
-            mlflow.sklearn.log_model(
-                model,
-                "model",
-                registered_model_name=ml_settings.MLFLOW_MODEL_REGISTRY_NAME,
+        top_importance = sorted(
+            importance_dict.items(), key=lambda item: item[1], reverse=True
+        )[:25]
+        if top_importance:
+            mlflow.log_metrics(
+                {f"importance_{feature}": value for feature, value in top_importance}
             )
 
-            importance_file, importance_dict = self._get_feature_importance(
-                model, X_train.columns
-            )
+        if importance_file:
+            mlflow.log_artifact(importance_file)
 
-            for feature, importance in importance_dict.items():
-                mlflow.log_metric(f"importance_{feature}", importance)
+            try:
+                os.remove(importance_file)
+            except Exception as e:
+                logger.warning(f"Failed to remove temporary file: {e}")
 
-            if importance_file:
-                mlflow.log_artifact(importance_file)
-
-                try:
-                    os.remove(importance_file)
-                except Exception as e:
-                    logger.warning(f"Failed to remove temporary file: {e}")
-
-            model_uri = f"runs:/{nested_run.info.run_id}/model"
-
-            return model, {"model_uri": model_uri, "run_id": nested_run.info.run_id}
-
-        finally:
-            if nested_run:
-                mlflow.end_run()
+        return model, model_info.model_uri
 
     async def train_model(
         self,
@@ -156,6 +138,10 @@ class ModelTrainer:
         end_date: datetime,
         hyperparams: Dict[str, Any] | None = None,
     ) -> Tuple[MLModel, Dict[str, Any]]:
+
+        params = normalize_gradient_boosting_params(
+            {**ml_settings.DEFAULT_GRADIENT_BOOSTING_PARAMS, **(hyperparams or {})}
+        )
 
         if mlflow.active_run():
             mlflow.end_run()
@@ -171,9 +157,7 @@ class ModelTrainer:
 
                 logger.info("Preparing training dataset...")
 
-                df = await prepare_training_dataset(
-                    self.session, start_date, end_date, mlflow_run_id=run_id
-                )
+                df = await prepare_training_dataset(self.session, start_date, end_date)
 
                 if df.empty or len(df) < 10:
                     error_msg = f"Insufficient data for training: {len(df)} samples"
@@ -221,6 +205,15 @@ class ModelTrainer:
 
                 y = df["is_fraud"]
 
+                class_counts = y.value_counts()
+                if len(class_counts) < 2 or class_counts.min() < 2:
+                    error_msg = (
+                        "Training needs at least 2 confirmed fraud and 2 legitimate "
+                        f"transactions, got {class_counts.to_dict()}"
+                    )
+                    logger.error(error_msg)
+                    raise ValueError(error_msg)
+
                 X_train, X_test, y_train, y_test = train_test_split(
                     X, y, test_size=0.2, random_state=42, stratify=y
                 )
@@ -229,8 +222,8 @@ class ModelTrainer:
                 mlflow.log_metric("test_size", len(X_test))
 
                 logger.info("Training gradient boosting model...")
-                model, run_info = self._train_gradient_boosting(
-                    X_train, y_train, hyperparams, run_id
+                model, model_uri = self._train_gradient_boosting(
+                    X_train, y_train, params
                 )
 
                 logger.info("Evaluating model performance...")
@@ -239,11 +232,11 @@ class ModelTrainer:
 
                 y_prob = model.predict_proba(X_test)[:, 1]
 
-                auc = roc_auc_score(y_test, y_prob)
-                precision = precision_score(y_test, y_pred)
-                recall = recall_score(y_test, y_pred)
-                f1 = f1_score(y_test, y_pred)
-                cm = confusion_matrix(y_test, y_pred)
+                auc = roc_auc_score(y_test, y_prob) if y_test.nunique() > 1 else 0.5
+                precision = precision_score(y_test, y_pred, zero_division=0)
+                recall = recall_score(y_test, y_pred, zero_division=0)
+                f1 = f1_score(y_test, y_pred, zero_division=0)
+                cm = confusion_matrix(y_test, y_pred, labels=[0, 1])
 
                 metrics = {
                     "auc": float(auc),
@@ -253,7 +246,7 @@ class ModelTrainer:
                     "true_negatives": int(cm[0, 0]),
                     "false_positives": int(cm[0, 1]),
                     "false_negatives": int(cm[1, 0]),
-                    "true_postives": int(cm[1, 1]),
+                    "true_positives": int(cm[1, 1]),
                 }
 
                 for name, value in metrics.items():
@@ -262,7 +255,7 @@ class ModelTrainer:
                 try:
                     version_num = 1
 
-                    stmt = select(MLModel).order_by("created_at desc").limit(1)
+                    stmt = select(MLModel).order_by(desc(MLModel.created_at)).limit(1)
 
                     result = await self.session.exec(stmt)
 
@@ -290,12 +283,11 @@ class ModelTrainer:
                     recall=metrics["recall"],
                     f1_score=metrics["f1"],
                     features=X.columns.to_list(),
-                    hyperparameters=hyperparams
-                    or ml_settings.DEFAULT_GRADIENT_BOOSTING_PARAMS,
+                    hyperparameters=params,
                     training_dataset_size=len(X_train),
                     mlflow_run_id=run_id,
                     mlflow_experiment_id=self.experiment_id,
-                    mlflow_model_uri=run_info["model_uri"],
+                    mlflow_model_uri=model_uri,
                     trained_at=datetime.now(timezone.utc),
                 )
 
@@ -306,8 +298,6 @@ class ModelTrainer:
                 logger.info(
                     f"Successfully trained model {model_record.id} with AUC: {metrics['auc']:.4f}"
                 )
-
-                mlflow.end_run()
 
                 return model_record, metrics
         except Exception as e:
