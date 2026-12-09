@@ -3,6 +3,7 @@
 .idea
 .envs/*
 !.envs/.env.example
+!.envs/.env.production.example
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
