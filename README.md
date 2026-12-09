@@ -1,4 +1,4 @@
-<img src="docs/assets/banner.png" alt="NextGen Bank: modern banking API, every transfer scored by AI before it moves" width="100%" />
+<img src="docs/assets/banner.png" alt="NextGen Bank: a FastAPI banking API where every transfer is scored by a fraud model before any money moves" width="100%" />
 
 # NextGen Bank
 
@@ -321,7 +321,7 @@ Runs, metrics, feature importances and registered versions appear in MLflow at h
 │   └── requirements.txt
 ├── docs/
 │   ├── architecture/           # Excalidraw source, PNG and SVG
-│   ├── assets/                 # banner and the HTML source of the share image
+│   ├── assets/                 # banner, share image and their Excalidraw source
 │   ├── fraud-detection/        # design notes on the rule-based and ML approaches
 │   ├── postman/                # collection, environment, zip
 │   └── screenshots/
