@@ -13,7 +13,7 @@ from ...api.routes.auth.deps import SessionDep
 from ...core.config import settings
 from ...core.db import engine
 from ...core.logging import get_logger
-from .config import DEFAULT_RATE_LIMITS, RATE_LIMIT_WHITELIST, RateLimitConfig
+from .config import RATE_LIMIT_WHITELIST, RateLimitConfig, resolve_rate_limit
 from .models import RateLimitLog
 
 logger = get_logger()
@@ -48,7 +48,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 try:
                     payload = jwt.decode(
                         access_token,
-                        settings.SITE_NAME,
+                        settings.SIGNING_KEY,
                         algorithms=[settings.JWT_ALGORITHM],
                     )
                     user_id = payload.get("id")
@@ -61,9 +61,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return key
         except Exception:
             return f"ratelimit:{endpoint}:{ip}"
-
-    async def _get_limit_config(self, endpoint: str) -> RateLimitConfig:
-        return DEFAULT_RATE_LIMITS.get(endpoint, DEFAULT_RATE_LIMITS["default"])
 
     async def _check_rate_limit(
         self,
@@ -153,15 +150,15 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         try:
-            endpoint = request.url.path
+            path = request.url.path
 
-            if endpoint in RATE_LIMIT_WHITELIST:
+            if path in RATE_LIMIT_WHITELIST:
                 response = await call_next(request)
                 response.headers["X-RateLimit-Limit"] = "unlimited"
                 response.headers["X-RateLimit-Remaining"] = "unlimited"
                 return response
 
-            config = await self._get_limit_config(endpoint)
+            endpoint, config = resolve_rate_limit(path)
 
             key = await self._get_rate_limit_key(request, endpoint)
 
