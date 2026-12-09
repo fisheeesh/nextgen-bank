@@ -5,7 +5,7 @@ import cloudinary
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# * points to src/
+# * points to the project root (/app inside the containers)
 BASE_DIR = Path(__file__).resolve().parent.parent.parent.parent
 
 LOCAL_DEFAULTS: dict[str, Any] = {

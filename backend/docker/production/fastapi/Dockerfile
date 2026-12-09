@@ -17,14 +17,14 @@ RUN pip wheel --wheel-dir /usr/src/app/wheels \
 
 FROM python AS python-run-stage
 
-ARG APP_HOME=/src
+ARG APP_HOME=/app
 ARG APP_USER=fastapi
 ARG APP_GROUP=fastapi
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/src/backend \
-    ALEMBIC_CONFIG=/src/backend/alembic.ini \
+    PYTHONPATH=/app/backend \
+    ALEMBIC_CONFIG=/app/backend/alembic.ini \
     MPLBACKEND=Agg
 
 WORKDIR ${APP_HOME}

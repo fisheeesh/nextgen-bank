@@ -36,7 +36,7 @@ RUN pip wheel --wheel-dir /usr/src/app/wheels \
 # $ Stage 2: Python run stage
 FROM python AS python-run-stage
 
-ARG APP_HOME=/src
+ARG APP_HOME=/app
 ARG APP_USER=fastapi
 ARG APP_GROUP=fastapi
 
@@ -46,8 +46,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     # ? Preventing python from buffering the output
     # ? This means that the output will be sent directly to the console or the terminal without any buffering thus allowing some real time output
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/src/backend \
-    ALEMBIC_CONFIG=/src/backend/alembic.ini \
+    PYTHONPATH=/app/backend \
+    ALEMBIC_CONFIG=/app/backend/alembic.ini \
     MPLBACKEND=Agg
 
 # ? After setting the environment variables, we're going to set the working directory to the application home directory in our container

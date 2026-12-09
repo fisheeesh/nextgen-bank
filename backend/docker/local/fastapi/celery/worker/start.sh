@@ -12,4 +12,4 @@ exec watchfiles \
     --filter python \
     --target-type command \
     "celery -A app.core.celery_app worker -Q nextgen_tasks,ml_tasks -l INFO" \
-    /src
+    /app

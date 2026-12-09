@@ -38,13 +38,13 @@ services:
       context: .
       dockerfile: ./backend/docker/production/fastapi/Dockerfile
     volumes:
-    - api_logs:/src/backend/app/logs
+    - api_logs:/app/backend/app/logs
     expose:
     - "8000"
     env_file:
     - ./.envs/.env.production
     environment:
-      PYTHONPATH: /src/backend
+      PYTHONPATH: /app/backend
     depends_on:
     - postgres
     - redis

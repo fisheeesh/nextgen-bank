@@ -10,4 +10,4 @@ exec watchfiles \
     --filter python \
     --target-type command \
     "celery -A app.core.celery_app beat -l INFO" \
-    /src
+    /app

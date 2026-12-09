@@ -29,15 +29,15 @@ services:
       context: .
       dockerfile: ./backend/docker/local/fastapi/Dockerfile
     volumes:
-    # ? this will map everything within our current directory to the /src directory
-    - .:/src
-    - ./backend/app/logs:/src/backend/app/logs
+    # ? this will map everything within our current directory to the /app directory
+    - .:/app
+    - ./backend/app/logs:/app/backend/app/logs
     ports:
     - "18000:8000"
     env_file:
     - ./.envs/.env.local
     environment:
-      PYTHONPATH: /src/backend
+      PYTHONPATH: /app/backend
     depends_on:
     - postgres
     - mailpit

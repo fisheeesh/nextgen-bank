@@ -19,4 +19,4 @@ exec watchfiles \
     --ignore-paths '.venv,.git,__pycache__,*.pyc' \
     --target-type command \
     "${FLOWER_CMD}" \
-    /src
+    /app
