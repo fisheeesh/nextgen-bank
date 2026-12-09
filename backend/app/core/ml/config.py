@@ -1,7 +1,10 @@
 import os
+from pathlib import Path
 from typing import Any, Dict
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ML_DATA_DIR = Path(__file__).resolve().parents[3] / "data" / "ml"
 
 
 class MLSettings(BaseSettings):
@@ -10,12 +13,8 @@ class MLSettings(BaseSettings):
     )
     MLFLOW_EXPERIMENT_NAME: str = "fraud_detection"
     MLFLOW_MODEL_REGISTRY_NAME: str = "fraud_detection_models"
-    MODEL_STORAGE_PATH: str = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ml", "models"
-    )
-    DATASET_STORAGE_PATH: str = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ml", "datasets"
-    )
+    MODEL_STORAGE_PATH: str = str(ML_DATA_DIR / "models")
+    DATASET_STORAGE_PATH: str = str(ML_DATA_DIR / "datasets")
     DEFAULT_TRAINING_LOOKBACK_DAYS: int = 90
     DEFAULT_PERFORMANCE_THRESHOLD: float = 0.85
     DEFAULT_GRADIENT_BOOSTING_PARAMS: Dict[str, Any] = {

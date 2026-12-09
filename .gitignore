@@ -141,9 +141,8 @@ celerybeat-schedule*
 celerybeat.pid
 
 # ML / MLflow generated artifacts
-backend/app/core/ml/datasets/*.csv
-backend/app/core/ml/models/
-.config/mlflow/
+backend/data/
+mlruns/
 
 # Redis
 *.rdb
