@@ -37,7 +37,7 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
 
 
 RUN groupadd -r ${APP_GROUP} && \
-    useradd -r -g ${APP_GROUP} -d ${APP_HOME} -m ${APP_USER}
+    useradd -r -g ${APP_GROUP} -d /home/${APP_USER} -m ${APP_USER}
 
 RUN mkdir -p ${APP_HOME}/backend/app/logs && \
     chown -R ${APP_USER}:${APP_GROUP} ${APP_HOME}/backend/app/logs && \
