@@ -4,6 +4,8 @@ from typing import Any, Dict
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from ..config import BASE_DIR
+
 ML_DATA_DIR = Path(__file__).resolve().parents[3] / "data" / "ml"
 
 
@@ -38,7 +40,7 @@ class MLSettings(BaseSettings):
     HIGH_RISK_THRESHOLD: float = 0.85
 
     model_config = SettingsConfigDict(
-        env_file="../../.envs/.env.local",
+        env_file=str(BASE_DIR / ".envs" / ".env.local"),
         env_ignore_empty=True,
         extra="ignore",
         env_prefix="ML_",

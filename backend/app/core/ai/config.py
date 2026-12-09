@@ -1,5 +1,7 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from ..config import BASE_DIR
+
 """
 Every transaction is going to analyzed and evaluated across multiple risk factors such as
 Amount -> where we shall evalute both the absolute amount and amounts related to the user's history
@@ -46,7 +48,7 @@ class AISettings(BaseSettings):
     LATE_HOURS_RISK: float = 0.9
 
     model_config = SettingsConfigDict(
-        env_file="../../.envs/.env.local",
+        env_file=str(BASE_DIR / ".envs" / ".env.local"),
         env_ignore_empty=True,
         extra="ignore",
         env_prefix="AI_",

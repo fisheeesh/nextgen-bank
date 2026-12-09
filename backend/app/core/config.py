@@ -1,17 +1,28 @@
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+
 import cloudinary
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # * points to src/
 BASE_DIR = Path(__file__).resolve().parent.parent.parent.parent
+
+LOCAL_DEFAULTS: dict[str, Any] = {
+    "OTP_EXPIRATION_MINUTES": 2,
+    "LOGOUT_DURATION_MINUTES": 2,
+    "ACTIVATION_TOKEN_EXPIRATION_MINUTES": 2,
+    "JWT_ACCESS_TOKEN_EXPIRATION_MINUTES": 30,
+    "COOKIE_SECURE": False,
+    "PASSWORD_RESET_TOKEN_EXPIRATION_MINUTES": 3,
+}
 
 
 class Settings(BaseSettings):
     ENVIRONMENT: Literal["local", "staging", "production"] = "production"
 
     model_config = SettingsConfigDict(
-        env_file=str(BASE_DIR / ".envs" / ".env.production"),
+        env_file=str(BASE_DIR / ".envs" / ".env.local"),
         env_ignore_empty=True,
         extra="ignore",
     )
@@ -40,17 +51,17 @@ class Settings(BaseSettings):
     RABBITMQ_USER: str = "guest"
     RABBITMQ_PASSWORD: str = "guest"
 
-    OTP_EXPIRATION_MINUTES: int = 2 if ENVIRONMENT == "local" else 5
+    OTP_EXPIRATION_MINUTES: int = 5
     LOGIN_ATTEMPTS: int = 3
-    LOGOUT_DURATION_MINUTES: int = 2 if ENVIRONMENT == "local" else 5
-    ACTIVATION_TOKEN_EXPIRATION_MINUTES: int = 2 if ENVIRONMENT == "local" else 5
+    LOGOUT_DURATION_MINUTES: int = 5
+    ACTIVATION_TOKEN_EXPIRATION_MINUTES: int = 5
     API_BASE_URL: str = ""
     SUPPORT_EMAIL: str = ""
     JWT_SECRET_KEY: str = ""
     JWT_ALGORITHM: str = "HS256"
-    JWT_ACCESS_TOKEN_EXPIRATION_MINUTES: int = 30 if ENVIRONMENT == "local" else 15
+    JWT_ACCESS_TOKEN_EXPIRATION_MINUTES: int = 15
     JWT_REFRESH_TOKEN_EXPIRATION_DAYS: int = 1
-    COOKIE_SECURE: bool = False if ENVIRONMENT == "local" else True
+    COOKIE_SECURE: bool = True
     COOKIE_ACCESS_NAME: str = "access_token"
     COOKIE_REFRESH_NAME: str = "refresh_token"
     COOKIE_LOGGED_IN_NAME: str = "logged_in"
@@ -65,7 +76,7 @@ class Settings(BaseSettings):
     COOKIE_PATH: str = "/"
     # ? use to sign JWT tokens to make them tamper resistant
     SIGNING_KEY: str = ""
-    PASSWORD_RESET_TOKEN_EXPIRATION_MINUTES: int = 3 if ENVIRONMENT == "local" else 5
+    PASSWORD_RESET_TOKEN_EXPIRATION_MINUTES: int = 5
 
     CLOUDINARY_CLOUD_NAME: str = ""
     CLOUDINARY_API_KEY: str = ""
@@ -84,6 +95,15 @@ class Settings(BaseSettings):
     CURRENCY_CODE_THB: str = "05"
 
     MAX_BANK_ACCOUNTS: int = 3
+
+    # ! class-body defaults cannot see the env value, so local overrides are applied after loading
+    @model_validator(mode="after")
+    def apply_local_defaults(self) -> "Settings":
+        if self.ENVIRONMENT == "local":
+            for name, value in LOCAL_DEFAULTS.items():
+                if name not in self.model_fields_set:
+                    setattr(self, name, value)
+        return self
 
 
 settings = Settings()
