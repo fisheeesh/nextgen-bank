@@ -4,6 +4,7 @@ from uuid import UUID
 
 import mlflow
 import mlflow.sklearn as mlflow_sklearn
+import pandas as pd
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -11,16 +12,39 @@ from ...core.ai.enums import AIReviewStatusEnum
 from ...core.logging import get_logger
 from ...core.ml.config import ml_settings
 from ...core.ml.models import MLModel, ModelPrediction, ModelStatusEnum
-from ...transactions.enums import TransactionStatusEnum
 from ...transactions.models import Transaction
 
 logger = get_logger()
+
+
+# * fitted models are cached per process so scoring a transaction never reloads from MLflow
+_MODEL_CACHE: dict[UUID, Any] = {}
 
 
 class ModelDeployer:
     def __init__(self, session: AsyncSession):
         self.session = session
         mlflow.set_tracking_uri(ml_settings.MLFLOW_TRACKING_URI)
+
+    def _set_production_alias(self, model: MLModel) -> None:
+        if not model.mlflow_run_id:
+            return
+        try:
+            client = mlflow.MlflowClient()
+            versions = client.search_model_versions(
+                f"name='{ml_settings.MLFLOW_MODEL_REGISTRY_NAME}' and run_id='{model.mlflow_run_id}'"
+            )
+            if versions:
+                client.set_registered_model_alias(
+                    ml_settings.MLFLOW_MODEL_REGISTRY_NAME,
+                    "production",
+                    versions[0].version,
+                )
+                logger.info(
+                    f"Set alias 'production' on {ml_settings.MLFLOW_MODEL_REGISTRY_NAME} v{versions[0].version}"
+                )
+        except Exception as e:
+            logger.warning(f"Failed to update MLflow registry alias: {e}")
 
     async def deploy_model(self, model_id: UUID) -> MLModel:
         model = await self.session.get(MLModel, model_id)
@@ -33,66 +57,26 @@ class ModelDeployer:
             )
 
         try:
-            stmt = select(MLModel).where(MLModel.status == ModelStatusEnum.DEPLOYED)
+            result = await self.session.exec(
+                select(MLModel).where(MLModel.status == ModelStatusEnum.DEPLOYED)
+            )
 
-            result = await self.session.exec(stmt)
-            current_deployed = result.first()
-
-            if current_deployed:
+            for current_deployed in result.all():
                 current_deployed.status = ModelStatusEnum.ARCHIVED
                 self.session.add(current_deployed)
 
-                if current_deployed.mlflow_run_id:
-                    try:
-                        with mlflow.start_run(run_id=current_deployed.mlflow_run_id):
-                            mlflow.log_param("deployment_status", "ARCHIVED")
-                            mlflow.log_param(
-                                "archived_at", datetime.now(timezone.utc).isoformat()
-                            )
+            model.status = ModelStatusEnum.DEPLOYED
+            model.deployed_at = datetime.now(timezone.utc)
+            self.session.add(model)
 
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to update MLflow status for archived model: {e}"
-                        )
+            await self.session.commit()
+            await self.session.refresh(model)
 
-                model.status = ModelStatusEnum.DEPLOYED
-                model.deployed_at = datetime.now(timezone.utc)
-                self.session.add(model)
+            self._set_production_alias(model)
 
-                if model.mlflow_run_id:
-                    try:
-                        with mlflow.start_run(run_id=model.mlflow_run_id):
-                            mlflow.log_param("deployment_status", "DEPLOYED")
-                            mlflow.log_param(
-                                "deployed_at", model.deployed_at.isoformat()
-                            )
-
-                            if model.mlflow_model_uri:
-                                model_name = "fraud_detection_gradient_boosting"
-                                client = mlflow.MlflowClient()
-                                versions = client.get_latest_versions(model_name)
-
-                                if versions:
-                                    latest_version = versions[0].version
-                                    client.transition_model_version_stage(
-                                        name=model_name,
-                                        version=latest_version,
-                                        stage="Production",
-                                    )
-                                    logger.info(
-                                        f"Transitioned model {model_name} version {latest_version} to Production"
-                                    )
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to update MLflow status for deployed model: {e}"
-                        )
-                await self.session.commit()
-
-                await self.session.refresh(model)
-
-                logger.info(
-                    f"Deployed model {model.name} (version {model.version}) to production"
-                )
+            logger.info(
+                f"Deployed model {model.name} (version {model.version}) to production"
+            )
 
             return model
         except Exception as e:
@@ -110,8 +94,14 @@ class ModelDeployer:
 class ModelInference:
     def __init__(self, session: AsyncSession):
         self.session = session
-        self.model_cache = {}
         mlflow.set_tracking_uri(ml_settings.MLFLOW_TRACKING_URI)
+
+    def _load_model(self, model_record: MLModel) -> Any:
+        if model_record.id not in _MODEL_CACHE:
+            _MODEL_CACHE[model_record.id] = mlflow_sklearn.load_model(
+                model_record.mlflow_model_uri
+            )
+        return _MODEL_CACHE[model_record.id]
 
     async def predict_fraud(
         self, transaction: Transaction
@@ -131,50 +121,37 @@ class ModelInference:
                 )
                 return await self._fallback_prediction(transaction)
 
-            from .feature_engineering import FeatureExtractor
+            from .feature_engineering import FeatureExtractor, encode_features
 
             feature_extractor = FeatureExtractor(self.session)
 
             features = await feature_extractor.extract_features_for_transaction(
                 transaction
             )
+            features.pop("transaction_id", None)
 
             try:
-                model: Any
-                if model_record.id not in self.model_cache:
-                    model = mlflow_sklearn.load_model(model_record.mlflow_model_uri)
-                    self.model_cache[model_record.id] = model
+                model = self._load_model(model_record)
 
-                else:
-                    model = self.model_cache[model_record.id]
-
-                if "transaction_id" in features:
-                    del features["transaction_id"]
-
-                import pandas as pd
-
-                feature_df = pd.DataFrame([features])
-
-                missing_cols = set(model.feature_names_in_) - set(feature_df.columns)
-                for col in missing_cols:
-                    feature_df[col] = 0
-
-                feature_df = feature_df.reindex(columns=list(model.feature_names_in_))
+                feature_df = encode_features(pd.DataFrame([features]))
+                feature_df = feature_df.reindex(
+                    columns=list(model.feature_names_in_), fill_value=0
+                )
 
                 fraud_probability = float(model.predict_proba(feature_df)[0, 1])
 
                 feature_importance = {}
 
                 if hasattr(model, "feature_importances_"):
-                    importance_values = model.feature_importances_
+                    for feature_name, importance in zip(
+                        model.feature_names_in_, model.feature_importances_
+                    ):
+                        contribution = float(importance) * float(
+                            feature_df[str(feature_name)].iloc[0]
+                        )
+                        if contribution > 0:
+                            feature_importance[str(feature_name)] = round(contribution, 6)
 
-                    for i, feature_name in enumerate(model.feature_names_in_):
-                        if i < len(importance_values):
-                            importance = float(importance_values[i])
-                            feature_value = float(feature_df[str(feature_name)].iloc[0])
-                            contribution = importance * feature_value
-                            if contribution > 0:
-                                feature_importance[feature_name] = contribution
                 top_features = dict(
                     sorted(
                         feature_importance.items(), key=lambda x: x[1], reverse=True
@@ -184,17 +161,6 @@ class ModelInference:
                 logger.error(f"Error loading or using MLflow model: {e}")
 
                 return await self._fallback_prediction(transaction)
-
-            if model_record.mlflow_run_id:
-                try:
-                    with mlflow.start_run(run_id=model_record.mlflow_run_id):
-                        mlflow.log_metric("prediction_count", 1, step=1)
-                        mlflow.log_metric("prediction_score", fraud_probability)
-
-                        mlflow.log_param("transaction_id", str(transaction.id))
-
-                except Exception as e:
-                    logger.warning(f"Failed to log prediction to MLflow: {e}")
 
             prediction = ModelPrediction(
                 transaction_id=transaction.id,
@@ -206,7 +172,6 @@ class ModelInference:
 
             self.session.add(prediction)
             await self.session.commit()
-            await self.session.refresh(prediction)
 
             prediction_details = {
                 "model_name": model_record.name,
@@ -286,10 +251,6 @@ async def update_transaction_risk(
 
     if fraud_probability >= risk_threshold:
         transaction.ai_review_status = AIReviewStatusEnum.FLAGGED
-
-        if transaction.status == TransactionStatusEnum.Pending:
-            transaction.status = TransactionStatusEnum.Pending
-
     else:
         transaction.ai_review_status = AIReviewStatusEnum.CLEARED
 
