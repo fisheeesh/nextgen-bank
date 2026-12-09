@@ -1,6 +1,6 @@
-<img src="docs/assets/banner.png" alt="NextGen Bank: a FastAPI banking API where every transfer is scored by a fraud model before any money moves" width="100%" />
-
 # NextGen Bank
+
+<img src="docs/assets/banner.png" alt="NextGen Bank: a FastAPI banking API where every transfer is scored by a fraud model before any money moves" width="100%" />
 
 <p>
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13" />
