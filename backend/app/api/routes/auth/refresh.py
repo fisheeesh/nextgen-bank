@@ -90,7 +90,7 @@ async def refresh_access_token(
                 "username": user.username,
                 "first_name": user.first_name,
                 "last_name": user.last_name,
-                "fullname": user.full_name,
+                "full_name": user.full_name,
                 "id_no": user.id_no,
                 "role": user.role,
             },

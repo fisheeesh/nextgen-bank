@@ -1,4 +1,5 @@
 import random
+import secrets
 import string
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,7 @@ _ph = PasswordHasher()
 
 
 def generate_otp(length: int = 6) -> str:
-    otp = "".join(random.choices(string.digits, k=length))
+    otp = "".join(secrets.choice(string.digits) for _ in range(length))
 
     return otp
 

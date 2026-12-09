@@ -59,6 +59,8 @@ async def get_current_user(
             )
         await user_auth_service.validate_user_status(user)
         return user
+    except HTTPException:
+        raise
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -73,7 +75,7 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
                 "status": "error",
-                "message": "Token has expired",
+                "message": "Invalid token",
                 "action": "Please login again",
             },
         )

@@ -20,7 +20,7 @@ async def activate_user(token: str, session: SessionDep):
 
         return {
             "message": "Account activated successfully",
-            "   email": user.email,
+            "email": user.email,
         }
     except ValueError as e:
         error_msg = str(e)
@@ -54,6 +54,10 @@ async def activate_user(token: str, session: SessionDep):
                     "action": "Please login to your account",
                 },
             )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"status": "error", "message": error_msg},
+        )
     except HTTPException as http_ex:
         raise http_ex
     except Exception as e:

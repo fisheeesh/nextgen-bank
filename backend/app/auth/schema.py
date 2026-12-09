@@ -74,6 +74,7 @@ class UserCreateSchema(BaseUserSchema):
                 },
             )
         return v
+        return v
 
 
 class UserReadSchema(BaseUserSchema):

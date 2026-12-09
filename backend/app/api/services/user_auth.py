@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -239,11 +240,11 @@ class UserAuthService:
             payload = jwt.decode(
                 token,
                 settings.JWT_SECRET_KEY,
-                algorithms=settings.JWT_ALGORITHM,
+                algorithms=[settings.JWT_ALGORITHM],
             )
 
             if payload.get("type") != "activation":
-                raise ValueError("Invalid token type")
+                raise ValueError("Invalid activation token")
 
             user_id = uuid.UUID(payload["id"])
 
@@ -263,13 +264,7 @@ class UserAuthService:
                 )
 
             if user.is_active:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "status": "error",
-                        "message": "User already activated",
-                    },
-                )
+                raise ValueError("User already activated")
             await self.reset_user_state(user, session, clear_otp=True, log_action=True)
 
             user.is_active = True
@@ -280,23 +275,11 @@ class UserAuthService:
 
             return user
         except jwt.ExpiredSignatureError:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "status": "error",
-                    "message": "Activation token expired",
-                },
-            )
+            raise ValueError("Activation token expired")
         except jwt.InvalidTokenError:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "status": "error",
-                    "message": "Invalid activation token",
-                },
-            )
-        except HTTPException as http_ex:
-            raise http_ex
+            raise ValueError("Invalid activation token")
+        except (HTTPException, ValueError):
+            raise
         except Exception as e:
             logger.error(f"Failed to activate user account: {e}")
             raise
@@ -316,7 +299,7 @@ class UserAuthService:
 
             await self.check_user_lockout(user, session)
 
-            if not user.otp or user.otp != otp:
+            if not user.otp or not hmac.compare_digest(user.otp, otp):
                 await self.increment_failed_login_attempts(user, session)
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
