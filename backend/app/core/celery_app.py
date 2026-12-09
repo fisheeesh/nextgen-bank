@@ -42,9 +42,9 @@ celery_app.conf.update(
     # ? soft time for task execution -> tasks will receive a timeout exception after this time
     task_soft_time_limit=5 * 60,
     # ? enable sending of the task related events
-    worker_send_taks_events=True,
+    worker_send_task_events=True,
     # ? tasks are acknowledged after completion
-    taks_acks_late=True,
+    task_acks_late=True,
     # ? rejexts tasks if worker is lost or disconnect
     task_reject_on_worker_lost=True,
     # ? prevent worker from prefetching too many tasks

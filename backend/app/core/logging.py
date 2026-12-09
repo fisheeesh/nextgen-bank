@@ -7,7 +7,7 @@ logger.remove()
 LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "logs")
 
 LOG_FORMAT = (
-    "{time:YYY-MM_DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} - {message}"
+    "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} - {message}"
 )
 
 logger.add(
