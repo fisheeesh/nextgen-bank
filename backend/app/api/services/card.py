@@ -149,10 +149,24 @@ async def block_virtual_card(
 
         card, card_owner = card_data
 
+        blocker = await session.get(User, blocked_by)
+
+        if not blocker or (
+            blocker.id != card_owner.id
+            and blocker.role != RoleChoicesSchema.ACCOUNT_EXECUTIVE
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "status": "error",
+                    "message": "Only the card owner or an account executive can block this card",
+                },
+            )
+
         if card.card_status == VirtualCardStatusEnum.Blocked:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"status": "error", "message": "Card is already bocked"},
+                detail={"status": "error", "message": "Card is already blocked"},
             )
 
         block_time = datetime.now(timezone.utc)
@@ -198,6 +212,7 @@ async def top_up_virtual_card(
     account_number: str,
     amount: float,
     description: str,
+    user_id: UUID,
     session: AsyncSession,
 ) -> tuple[VirtualCard, Transaction]:
     try:
@@ -207,7 +222,9 @@ async def top_up_virtual_card(
             .where(
                 VirtualCard.id == card_id,
                 BankAccount.account_number == account_number,
+                BankAccount.user_id == user_id,
             )
+            .with_for_update()
         )
 
         result = await session.exec(statement)
@@ -239,7 +256,7 @@ async def top_up_virtual_card(
                 },
             )
 
-        if Decimal(str(bank_account.balance)) < Decimal(str(amount)):
+        if bank_account.balance < Decimal(str(amount)):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -259,7 +276,7 @@ async def top_up_virtual_card(
 
         reference = f"TOPUP{uuid.uuid4().hex[:8].upper()}"
 
-        balance_before = Decimal(str(bank_account.balance))
+        balance_before = bank_account.balance
         balance_after = balance_before - Decimal(str(amount))
 
         current_time = datetime.now(timezone.utc)
@@ -284,7 +301,7 @@ async def top_up_virtual_card(
             },
         )
 
-        bank_account.balance = float(balance_after)
+        bank_account.balance = balance_after
 
         card.available_balance += amount
         card.total_topped_up += amount

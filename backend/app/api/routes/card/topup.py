@@ -78,6 +78,7 @@ async def top_up_card(
             account_number=top_up_data.account_number,
             amount=top_up_data.amount,
             description=top_up_data.description,
+            user_id=current_user.id,
             session=session,
         )
 
