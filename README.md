@@ -10,6 +10,7 @@
   <img src="https://img.shields.io/badge/scikit--learn-1.6-F7931E?logo=scikitlearn&logoColor=white" alt="scikit-learn" />
   <img src="https://img.shields.io/badge/MLflow-3.14-0194E2?logo=mlflow&logoColor=white" alt="MLflow" />
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white" alt="Docker Compose" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow" alt="MIT License" /></a>
 </p>
 
 NextGen Bank is a production-style banking REST API built with FastAPI. Customers open multi-currency accounts, move money with OTP-protected transfers, issue virtual cards and download PDF statements. Tellers and account executives run the branch side: deposits, cash withdrawals, KYC approval and card activation.
@@ -35,6 +36,7 @@ Every transfer and withdrawal is scored by a **Gradient Boosting fraud model** b
 - [Configuration](#configuration)
 - [Production deployment](#production-deployment)
 - [Screenshots](#screenshots)
+- [License](#license)
 
 ## Highlights
 
@@ -383,3 +385,7 @@ All settings come from environment variables:
 | Scalar API reference | MLflow training run | Transfer OTP in Mailpit |
 | --- | --- | --- |
 | ![Scalar API reference](docs/screenshots/scalar-api-docs.png) | ![MLflow training run](docs/screenshots/mlflow-training-run.png) | ![Transfer OTP email](docs/screenshots/mailpit-transfer-otp.png) |
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Swam Yi Phyo.
