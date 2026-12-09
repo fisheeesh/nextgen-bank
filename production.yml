@@ -1,3 +1,5 @@
+name: nextgen-bank
+
 services:
   traefik:
     image: docker.io/traefik:v3
@@ -23,8 +25,8 @@ services:
     - "--certificatesresolvers.myresolver.acme.tlschallenge=true"
     - "--certificatesresolvers.myresolver.acme.email=swamyiphyo.dev@gmail.com"
     - "--certificatesresolvers.myresolver.acme.storage=/certificates/acme.json"
-    - "--entrypoint.web.http.redirectiions.entryPoint.to=websecure"
-    - "--entrypoint.web.http.redirectiions.entryPoint.scheme=https"
+    - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+    - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
     - "--accesslog=true"
     - "--accesslog.filePath=/var/log/traefik/access.log"
     - "--log.filePath=/var/log/traefik/traefik.log"
@@ -38,7 +40,7 @@ services:
     volumes:
     - api_logs:/src/backend/app/logs
     expose:
-    - "8000:8000"
+    - "8000"
     env_file:
     - ./.envs/.env.production
     environment:
@@ -54,7 +56,7 @@ services:
     - "traefik.enable=true"
     - "traefik.http.routers.api.entrypoints=websecure"
     - "traefik.http.routers.api.rule=Host(`api.syp.dev`)"
-    - "traefik.http.routers.api.tls.certresolver=myreolver"
+    - "traefik.http.routers.api.tls.certresolver=myresolver"
     - "traefik.http.routers.api.service=api-service"
     - "traefik.http.services.api-service.loadbalancer.healthcheck.path=/health"
     - "traefik.http.services.api-service.loadbalancer.healthcheck.interval=30s"
@@ -63,14 +65,12 @@ services:
 
   mlflow:
     image: ghcr.io/mlflow/mlflow:v3.14.0
-    ports:
-    - "4000:4000"
     volumes:
     - nextgen_mlflow_data_prod:/mlflow
     env_file:
     - ./.envs/.env.production
     command: >
-      mlflow server  --host 0.0.0.0  --port 4000  --backend-store-uri ${MLFLOW_BACKEND_STORE_URI}  --artifacts-destination ${MLFLOW_ARTIFACTS_DESTINATION}  --serve-artifacts 
+      sh -c 'mlflow server --host 0.0.0.0 --port 4000 --backend-store-uri "$$MLFLOW_BACKEND_STORE_URI" --artifacts-destination "$$MLFLOW_ARTIFACTS_DESTINATION" --serve-artifacts --allowed-hosts "mlflow,mlflow:4000,$$MLFLOW_PUBLIC_HOST"'
     depends_on:
     - postgres
     networks:
@@ -79,15 +79,13 @@ services:
     - "traefik.enable=true"
     - "traefik.http.routers.mlflow.entrypoints=websecure"
     - "traefik.http.routers.mlflow.rule=Host(`mlflow.syp.dev`)"
-    - "traefik.http.routers.mlflow.tls.certresolver=myreolver"
+    - "traefik.http.routers.mlflow.tls.certresolver=myresolver"
     - "traefik.http.services.mlflow.loadbalancer.server.port=4000"
 
   postgres:
     build:
       context: .
-      dockerfile: ./backend/docker/prod/postgres/Dockerfile
-    ports:
-    - "5432:5432"
+      dockerfile: ./backend/docker/production/postgres/Dockerfile
     volumes:
     - nextgen_prod_db:/var/lib/postgresql/data
     env_file:
@@ -103,9 +101,6 @@ services:
 
   rabbitmq:
     image: docker.io/rabbitmq:3.13-management
-    ports:
-    - "15673:15672"
-    - "5674:5672"
     volumes:
     - rabbitmq_data_prod:/var/lib/rabbitmq
     networks:
@@ -114,18 +109,18 @@ services:
     - "traefik.enable=true"
     - "traefik.http.routers.rabbitmq.entrypoints=websecure"
     - "traefik.http.routers.rabbitmq.rule=Host(`rabbitmq.syp.dev`)"
-    - "traefik.http.routers.rabbitmq.tls.certresolver=myreolver"
+    - "traefik.http.routers.rabbitmq.tls.certresolver=myresolver"
     - "traefik.http.services.rabbitmq.loadbalancer.server.port=15672"
 
   celeryworker:
     <<: *api
     ports: []
+    labels:
+    - "traefik.enable=false"
     command: /start-celeryworker.sh
 
   flower:
     <<: *api
-    ports:
-    - "5555:5555"
     volumes:
     - nextgen_flower_data_prod:/data
     command: /start-flower.sh
@@ -136,12 +131,14 @@ services:
     - "traefik.enable=true"
     - "traefik.http.routers.flower.entrypoints=websecure"
     - "traefik.http.routers.flower.rule=Host(`flower.syp.dev`)"
-    - "traefik.http.routers.flower.tls.certresolver=myreolver"
+    - "traefik.http.routers.flower.tls.certresolver=myresolver"
     - "traefik.http.services.flower.loadbalancer.server.port=5555"
 
   celerybeat:
     <<: *api
     ports: []
+    labels:
+    - "traefik.enable=false"
     command: /start-celerybeat.sh
     depends_on:
     - redis
