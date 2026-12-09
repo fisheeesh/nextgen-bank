@@ -11,15 +11,6 @@ logger = logging.getLogger(__name__)
 
 def cleanup_mlflow_runs():
     try:
-        # * User internal service name for cleanup to avoid SSL issues
-        # * In production, use the internal service name instead of external URL
-        tracking_uri = ml_settings.MLFLOW_TRACKING_URI
-
-        # * If the tracking URI is an external HTTPS URL, use internal service name
-        if tracking_uri.startswith("https://") and "api.syp.dev" in tracking_uri:
-            tracking_uri = "https://mlflow:4000"
-            logger.info(f"Using internal MLflow URI for cleanup: {tracking_uri}")
-
         mlflow.set_tracking_uri(ml_settings.MLFLOW_TRACKING_URI)
 
         active_run = mlflow.active_run()
