@@ -6,8 +6,6 @@ set -o nounset
 
 set -o pipefail
 
-export PYTHONPATH=/src/backend
-
 exec watchfiles \
     --filter python \
     --target-type command \

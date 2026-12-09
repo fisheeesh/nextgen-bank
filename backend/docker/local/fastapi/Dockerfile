@@ -45,7 +45,10 @@ ARG APP_GROUP=fastapi
 ENV PYTHONDONTWRITEBYTECODE=1 \
     # ? Preventing python from buffering the output
     # ? This means that the output will be sent directly to the console or the terminal without any buffering thus allowing some real time output
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/src/backend \
+    ALEMBIC_CONFIG=/src/backend/alembic.ini \
+    MPLBACKEND=Agg
 
 # ? After setting the environment variables, we're going to set the working directory to the application home directory in our container
 WORKDIR ${APP_HOME}

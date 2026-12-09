@@ -6,8 +6,6 @@ set -o nounset
 
 set -o pipefail
 
-export PYTHONPATH=/src/backend
-
 FLOWER_CMD="celery \
     -A app.core.celery_app \
     -b ${CELERY_BROKER_URL} \
