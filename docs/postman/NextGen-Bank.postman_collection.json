@@ -1,0 +1,4008 @@
+{
+  "info": {
+    "_postman_id": "e08552f1-28ce-5ae6-9195-0e0725c4c4c6",
+    "name": "NextGen Bank API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "REST API of **NextGen Bank**: accounts, transfers, cards and statements, with every transfer and withdrawal scored by a **Gradient Boosting fraud model** (scikit-learn + MLflow) before any money moves.\n\n## Run it end to end\n\n1. Start the stack and seed demo data from the repository root:\n   ```bash\n   make build\n   make seed-db\n   ```\n2. Import this collection and the **NextGen Bank - Local (Docker)** environment, then select the environment.\n3. Open the collection runner and run folders **01 to 10** in order (folder 11 is manual).\n\nThe folders tell one story across five roles: a new customer signs up and completes KYC, an account executive activates the account, a teller deposits cash, a seeded customer sends an OTP-protected transfer, the new customer tries a large transfer that the AI scores, the executive reviews it, and the super admin trains, evaluates and deploys the fraud model.\n\n## Authentication\n\nLogin is two steps (`request-otp`, then `verify-otp`). The API answers with **httpOnly cookies** (`access_token`, `refresh_token`), so Postman's cookie jar authenticates every request after a login; there is no bearer token to copy.\n\nLocally every email (OTPs, activation and reset links) goes to **Mailpit** at http://localhost:18025. The \"read ... from Mailpit\" requests pull the code out of the newest email through the Mailpit API, so the whole collection runs hands-free.\n\n## Seeded accounts (`make seed-db`)\n\n| Role | Email | Password |\n| --- | --- | --- |\n| Super admin | user1@example.com | password123 |\n| Account executive | user2@example.com | password123 |\n| Teller | user3@example.com | password123 |\n| Customer | user4@example.com ... user20@example.com | password123 |\n\nThe security answer of every seeded user is `test answer`.\n\n## Conventions\n\n- Base URL: `{{baseUrl}}` = `http://localhost:18000/api/v1` (through Traefik: `http://api.localhost:18080/api/v1`).\n- Money-moving POSTs (`withdraw`, `transfer/initiate`, card `top-up`) need an `Idempotency-Key` header with a UUID v4. Replaying a key returns the stored response.\n- Errors share one shape: `{\"detail\": {\"status\": \"error\", \"message\": \"...\", \"action\": \"...\"}}`.\n- Rate limits are per route and per user or IP, and come back in the `X-RateLimit-*` headers. Going over the limit returns **429**."
+  },
+  "item": [
+    {
+      "id": "bfff317b-07ff-5b40-9dbd-1bf2e69b3cc7",
+      "name": "01 Health and docs",
+      "description": "Liveness of the API and its dependencies.",
+      "item": [
+        {
+          "id": "521a3142-0155-5728-8f29-57f55c10e913",
+          "name": "Health check",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{hostUrl}}/health",
+              "host": [
+                "{{hostUrl}}"
+              ],
+              "path": [
+                "health"
+              ]
+            },
+            "description": "Aggregated health of PostgreSQL, Redis and Celery (cached for 25 s). Returns 200 healthy, 206 degraded or 503 unhealthy. Traefik uses it as the load balancer health check. Interactive docs live at `/api/v1/docs` (Swagger), `/api/v1/redoc` and `/scalar`."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"all services healthy\", () => pm.expect(pm.response.json().status).to.eql(\"healthy\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "d3a558cd-963b-5377-9311-e4b44bfefa32",
+          "name": "Welcome",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/home/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "home"
+              ]
+            },
+            "description": "Simple welcome message, handy as a smoke test through Traefik."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "12c43a26-5519-514c-ae47-ece6865f75ce",
+      "name": "02 Onboarding: new customer",
+      "description": "A brand new customer signs up, activates the account from the emailed link, logs in with an OTP, completes KYC (profile + next of kin) and opens a USD current account. The account starts **pending** until an account executive verifies it.",
+      "item": [
+        {
+          "id": "e442b2c7-0109-5321-afc7-971bd1095830",
+          "name": "Register",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/register",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "register"
+              ]
+            },
+            "description": "Creates an inactive user with an auto-generated username (bank initials + random, e.g. `NB-7Q2K9X1A`), hashes the password with **argon2** and emails a signed activation link (JWT, short expiry). Rate limited to 3 per hour per IP.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\",\n  \"first_name\": \"Ada\",\n  \"middle_name\": \"Grace\",\n  \"last_name\": \"Lovelace\",\n  \"id_no\": {{newIdNo}},\n  \"security_question\": \"favorite_color\",\n  \"security_answer\": \"{{securityAnswer}}\",\n  \"password\": \"{{newPassword}}\",\n  \"confirm_password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const stamp = Date.now();",
+                  "pm.collectionVariables.set(\"newEmail\", `demo.${stamp}@example.com`);",
+                  "pm.collectionVariables.set(\"newIdNo\", String(10000000 + Math.floor(Math.random() * 89999999)));",
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));",
+                  "const user = pm.response.json();",
+                  "pm.collectionVariables.set(\"newUsername\", user.username);",
+                  "pm.test(\"account starts inactive and pending\", () => {",
+                  "    pm.expect(user.is_active).to.be.false;",
+                  "    pm.expect(user.account_status).to.eql(\"pending\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "91109c26-f88b-5865-aea4-7128895e35bf",
+          "name": "Read activation link from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{newEmail}}\" subject:\"Activate your Account\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{newEmail}}\" subject:\"Activate your Account\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: extracts the activation token from the activation email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/activate\\/([^\\s\\\"<]+)/);",
+                  "            pm.test(\"activationToken found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"activationToken\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "e373e8c5-ccf4-56cd-b59d-760c565662cd",
+          "name": "Activate account",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/auth/activate/{{activationToken}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "activate",
+                "{{activationToken}}"
+              ]
+            },
+            "description": "Validates the activation JWT and activates the user. Expired links return **410 Gone** with a link to request a new one."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "28c37698-f39a-56d0-9ad5-3c05268c72fb",
+          "name": "Resend activation link (already active)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/resend-activation-link",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "resend-activation-link"
+              ]
+            },
+            "description": "Shows the guard: an already active account cannot request another activation link.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 400\", () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "8994daa1-9a58-50e5-b5d5-7e1ef6d1bca5",
+          "name": "Login as new customer: request OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/request-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "request-otp"
+              ]
+            },
+            "description": "Step 1 of the two-step login for the **new customer**. The password is checked (3 wrong attempts lock the account), then a 6-digit OTP is emailed. Locally every email lands in Mailpit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\",\n  \"password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "2d34dd5e-aa1b-5188-a34a-083a3d3b4864",
+          "name": "Login as new customer: read OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{newEmail}}\" subject:\"Your Login OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{newEmail}}\" subject:\"Your Login OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the newest login OTP email from the Mailpit API and stores it in `loginOtp`. Retries for a few seconds while the Celery worker delivers the email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"loginOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"loginOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "82cc85b1-8229-57e8-b893-97b7e9a7292c",
+          "name": "Login as new customer: verify OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/verify-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "verify-otp"
+              ]
+            },
+            "description": "Step 2: exchanges the OTP for `access_token` (15 min) and `refresh_token` (1 day) **httpOnly cookies**. Postman keeps them in its cookie jar, so every following request is authenticated as this user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\",\n  \"otp\": \"{{loginOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"auth cookies are set\", () => pm.expect(pm.cookies.has(\"access_token\")).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "99d32f73-a1fb-5964-9f5c-0362f7a90988",
+          "name": "Create profile (KYC)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/profile/create",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "profile",
+                "create"
+              ]
+            },
+            "description": "KYC profile. Country fields are validated as ISO country codes and phone numbers with `phonenumbers`. ID expiry must be after the issue date.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Miss\",\n  \"gender\": \"Female\",\n  \"date_of_birth\": \"1992-12-10\",\n  \"country_of_birth\": \"Thailand\",\n  \"place_of_birth\": \"Bangkok\",\n  \"marital_status\": \"Single\",\n  \"means_of_identification\": \"Passport\",\n  \"id_issue_date\": \"2023-01-15\",\n  \"id_expiry_date\": \"2033-01-14\",\n  \"passport_number\": \"AA1234567\",\n  \"nationality\": \"Thai\",\n  \"phone_number\": \"+66812345678\",\n  \"address\": \"99 Sukhumvit Road\",\n  \"city\": \"Bangkok\",\n  \"country\": \"Thailand\",\n  \"employement_status\": \"Employed\",\n  \"employer_name\": \"Analytical Engines Ltd\",\n  \"employer_address\": \"1 Silom Road\",\n  \"employer_city\": \"Bangkok\",\n  \"employer_country\": \"Thailand\",\n  \"annual_income\": 85000,\n  \"date_of_employment\": \"2020-06-01\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "1bed209f-8753-5b0b-80b2-ed35a3d49af3",
+          "name": "Get my profile",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/profile/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "profile",
+                "me"
+              ]
+            },
+            "description": "Returns the authenticated user together with their KYC profile."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "2286e438-88b1-550d-8f68-caa864bf1b3c",
+          "name": "Update profile",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/profile/update",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "profile",
+                "update"
+              ]
+            },
+            "description": "Partial update: only the fields you send change.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"city\": \"Chiang Mai\",\n  \"annual_income\": 92000\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "46b60320-8584-5495-9e8a-ad750641e284",
+          "name": "Add next of kin",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/next-of-kin/create",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "next-of-kin",
+                "create"
+              ]
+            },
+            "description": "At least one next of kin is required before a bank account can be opened.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"full_name\": \"Charles Babbage\",\n  \"relationship\": \"Parent\",\n  \"email\": \"charles@example.com\",\n  \"phone_number\": \"+66898765432\",\n  \"address\": \"12 Rama IV Road\",\n  \"city\": \"Bangkok\",\n  \"country\": \"Thailand\",\n  \"nationality\": \"Thai\",\n  \"is_primary\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set(\"nextOfKinId\", pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "8a14db40-772e-5e13-8288-8a795ffeb1a3",
+          "name": "List next of kin",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/next-of-kin/all",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "next-of-kin",
+                "all"
+              ]
+            },
+            "description": "All next of kin for the current user."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "5b3b1d8e-f0b1-5693-b3c2-33c961c754f4",
+          "name": "Update next of kin",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/next-of-kin/{{nextOfKinId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "next-of-kin",
+                "{{nextOfKinId}}"
+              ]
+            },
+            "description": "Partial update of one next of kin owned by the current user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"address\": \"88 Rama IV Road\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "d2ce6419-6890-5827-bac0-d4c9b7631c8a",
+          "name": "Open bank account",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/create",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "create"
+              ]
+            },
+            "description": "Opens an account (max 3 per user, first one becomes primary). The 16-digit number is bank code + branch code + ISO currency code + random digits + a **Luhn check digit**.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"account_type\": \"current\",\n  \"currency\": \"USD\",\n  \"account_name\": \"Ada Everyday\",\n  \"is_primary\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));",
+                  "const account = pm.response.json();",
+                  "pm.collectionVariables.set(\"newAccountId\", account.id);",
+                  "pm.collectionVariables.set(\"newAccountNumber\", account.account_number);",
+                  "pm.test(\"16-digit account number\", () => pm.expect(account.account_number).to.match(/^\\d{16}$/));",
+                  "pm.test(\"pending until KYC is verified\", () => pm.expect(account.account_status).to.eql(\"pending\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "fccd584d-0d45-5185-acc3-92bae4a4cf6b",
+          "name": "List my bank accounts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/all",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "all"
+              ]
+            },
+            "description": "All accounts of the current user, primary first."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"new account listed\", () => pm.expect(pm.response.json().length).to.be.above(0));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "afc964c1-f3cf-52ab-a54e-2f2b883aa78a",
+      "name": "03 Account executive: KYC approval",
+      "description": "An account executive verifies the KYC and activates the pending account. Executives cannot verify their own accounts.",
+      "item": [
+        {
+          "id": "7150b927-073e-5fa6-aae2-8cb7e01ca055",
+          "name": "Login as account executive: request OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/request-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "request-otp"
+              ]
+            },
+            "description": "Step 1 of the two-step login for the **account executive**. The password is checked (3 wrong attempts lock the account), then a 6-digit OTP is emailed. Locally every email lands in Mailpit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{executiveEmail}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "40827590-f2ee-5cfc-a47c-fdfc15ed2cce",
+          "name": "Login as account executive: read OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{executiveEmail}}\" subject:\"Your Login OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{executiveEmail}}\" subject:\"Your Login OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the newest login OTP email from the Mailpit API and stores it in `loginOtp`. Retries for a few seconds while the Celery worker delivers the email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"loginOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"loginOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "52cc3488-1154-5ff6-bf75-8c4e80f28c34",
+          "name": "Login as account executive: verify OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/verify-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "verify-otp"
+              ]
+            },
+            "description": "Step 2: exchanges the OTP for `access_token` (15 min) and `refresh_token` (1 day) **httpOnly cookies**. Postman keeps them in its cookie jar, so every following request is authenticated as this user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{executiveEmail}}\",\n  \"otp\": \"{{loginOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"auth cookies are set\", () => pm.expect(pm.cookies.has(\"access_token\")).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "21a5fb23-9dbe-55ba-9b9d-9549804c2a30",
+          "name": "Activate bank account",
+          "request": {
+            "method": "PATCH",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/{{newAccountId}}/activate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "{{newAccountId}}",
+                "activate"
+              ]
+            },
+            "description": "**Account executive only.** Marks KYC as verified, records who verified it and when, activates the account and emails the customer."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"account is active\", () => pm.expect(pm.response.json().account_status).to.eql(\"active\"));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "b2719974-586f-5397-a626-2e0ad794b690",
+      "name": "04 Teller desk: cash in and out",
+      "description": "Branch operations. Deposits and cash withdrawals are **teller only** and every withdrawal is scored by the fraud model before money leaves the account.",
+      "item": [
+        {
+          "id": "6c33968f-41d5-5dd7-9833-4b439ef75614",
+          "name": "Login as teller: request OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/request-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "request-otp"
+              ]
+            },
+            "description": "Step 1 of the two-step login for the **teller**. The password is checked (3 wrong attempts lock the account), then a 6-digit OTP is emailed. Locally every email lands in Mailpit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{tellerEmail}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "e201af7f-691a-5f2c-ac5e-e0e2a3c160a8",
+          "name": "Login as teller: read OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{tellerEmail}}\" subject:\"Your Login OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{tellerEmail}}\" subject:\"Your Login OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the newest login OTP email from the Mailpit API and stores it in `loginOtp`. Retries for a few seconds while the Celery worker delivers the email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"loginOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"loginOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "d15a9fdd-c43d-52e3-bdf7-9e8742678374",
+          "name": "Login as teller: verify OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/verify-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "verify-otp"
+              ]
+            },
+            "description": "Step 2: exchanges the OTP for `access_token` (15 min) and `refresh_token` (1 day) **httpOnly cookies**. Postman keeps them in its cookie jar, so every following request is authenticated as this user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{tellerEmail}}\",\n  \"otp\": \"{{loginOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"auth cookies are set\", () => pm.expect(pm.cookies.has(\"access_token\")).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "9c3630d8-5e99-51b8-85dd-28af5bef3806",
+          "name": "Deposit cash",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/deposit",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "deposit"
+              ]
+            },
+            "description": "**Teller only.** Credits the account under a row lock (`SELECT ... FOR UPDATE`) and emails a deposit alert.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"account_id\": \"{{newAccountId}}\",\n  \"amount\": {{depositAmount}},\n  \"description\": \"Opening cash deposit\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "89e19a9e-6c59-50f1-a58f-b7cb18071075",
+          "name": "Cash withdrawal",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{withdrawKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/withdraw",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "withdraw"
+              ]
+            },
+            "description": "**Teller only.** Identifies the customer by account number + username, scores the withdrawal with the AI model, then debits the balance under a row lock. Requires an `Idempotency-Key` (UUID v4).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"account_number\": \"{{newAccountNumber}}\",\n  \"amount\": 120.0,\n  \"username\": \"{{newUsername}}\",\n  \"description\": \"Counter withdrawal\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"withdrawKey\", pm.variables.replaceIn(\"{{$guid}}\"));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "67e71def-bae0-5539-8a3c-dd335df0cc01",
+          "name": "Cash withdrawal (same idempotency key)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{withdrawKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/withdraw",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "withdraw"
+              ]
+            },
+            "description": "Replaying the same key returns the stored response instead of withdrawing twice.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"account_number\": \"{{newAccountNumber}}\",\n  \"amount\": 120.0,\n  \"username\": \"{{newUsername}}\",\n  \"description\": \"Counter withdrawal\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));",
+                  "pm.test(\"replayed from cache, no double debit\", () => pm.expect(pm.response.json().message).to.eql(\"Retrieved from cache\"));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "a32c0075-efec-53c8-90f7-d4311383810d",
+      "name": "05 Transfers: OTP-protected money movement",
+      "description": "A seeded customer sends money to the new customer. Transfers are two-step: **initiate** (security answer + AI fraud score) then **complete** with an OTP that is bound to that one transfer. Different currencies are converted with a 0.5% fee.",
+      "item": [
+        {
+          "id": "6deb7c78-aaad-5230-96ea-8cd58cdc8688",
+          "name": "Login as seeded customer: request OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/request-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "request-otp"
+              ]
+            },
+            "description": "Step 1 of the two-step login for the **seeded customer**. The password is checked (3 wrong attempts lock the account), then a 6-digit OTP is emailed. Locally every email lands in Mailpit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{customerEmail}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "593ed275-96ee-51af-9048-c9e19270cf4b",
+          "name": "Login as seeded customer: read OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{customerEmail}}\" subject:\"Your Login OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{customerEmail}}\" subject:\"Your Login OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the newest login OTP email from the Mailpit API and stores it in `loginOtp`. Retries for a few seconds while the Celery worker delivers the email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"loginOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"loginOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "aee63295-bdf6-5bf9-899a-f0cbea27abc2",
+          "name": "Login as seeded customer: verify OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/verify-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "verify-otp"
+              ]
+            },
+            "description": "Step 2: exchanges the OTP for `access_token` (15 min) and `refresh_token` (1 day) **httpOnly cookies**. Postman keeps them in its cookie jar, so every following request is authenticated as this user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{customerEmail}}\",\n  \"otp\": \"{{loginOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"auth cookies are set\", () => pm.expect(pm.cookies.has(\"access_token\")).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "165cc3c4-874d-5f3e-83c4-15ac83240c23",
+          "name": "List my bank accounts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/all",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "all"
+              ]
+            },
+            "description": "Picks the customer's primary account as the sender."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "const accounts = pm.response.json();",
+                  "pm.collectionVariables.set(\"customerAccountId\", accounts[0].id);",
+                  "pm.collectionVariables.set(\"customerAccountNumber\", accounts[0].account_number);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "44a730fc-fc6d-54a6-8b92-e116905973c9",
+          "name": "Initiate transfer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{transferKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/transfer/initiate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "transfer",
+                "initiate"
+              ]
+            },
+            "description": "Checks ownership, the security answer and the balance, works out any FX conversion, then **scores the transfer with the Gradient Boosting model**. A score of 0.7 or higher holds it for review; otherwise a transfer-specific OTP is emailed.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sender_account_id\": \"{{customerAccountId}}\",\n  \"receiver_account_number\": \"{{newAccountNumber}}\",\n  \"amount\": 75.5,\n  \"security_answer\": \"{{securityAnswer}}\",\n  \"description\": \"Dinner split\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"transferKey\", pm.variables.replaceIn(\"{{$guid}}\"));",
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 202\", () => pm.response.to.have.status(202));",
+                  "pm.collectionVariables.set(\"transferReference\", pm.response.json().data.reference);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "c04dc599-f89f-5640-9143-bbb475b7d4a0",
+          "name": "Read transfer OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{customerEmail}}\" subject:\"Transfer Authorization OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{customerEmail}}\" subject:\"Transfer Authorization OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the transfer OTP email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"transferOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"transferOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "5e1bb65c-9692-52d6-ad16-cfb41d023f05",
+          "name": "Complete transfer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/transfer/complete",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "transfer",
+                "complete"
+              ]
+            },
+            "description": "Only the sender can complete it. The OTP is checked in constant time against an HMAC stored on the transaction, both account rows are locked in id order (no deadlocks), balances move and both parties get an alert email. A wrong OTP fails the transfer for good.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"transfer_reference\": \"{{transferReference}}\",\n  \"otp\": \"{{transferOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"transfer completed\", () => pm.expect(pm.response.json().status).to.eql(\"success\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "e2399e7c-9236-5177-9c08-60fb6d30e7f2",
+          "name": "Transaction history",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/history?limit=10",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "history"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "10"
+                },
+                {
+                  "key": "transaction_type",
+                  "value": "transfer",
+                  "disabled": true
+                },
+                {
+                  "key": "min_amount",
+                  "value": "50",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Paginated history with filters (date range, type, category, status, amount range) and the counterparty name and account for each line."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"has transactions\", () => pm.expect(pm.response.json().total).to.be.above(0));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "3cb6464c-d5bb-545e-8535-6049c1983b5c",
+          "name": "Generate PDF statement",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/statement/generate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "statement",
+                "generate"
+              ]
+            },
+            "description": "Queues a Celery task that renders the statement with reportlab and keeps it in Redis for an hour. Pass `account_number` for a single account.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"start_date\": \"2026-01-01T00:00:00Z\",\n  \"end_date\": \"2026-12-31T23:59:59Z\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 202\", () => pm.response.to.have.status(202));",
+                  "pm.collectionVariables.set(\"statementId\", pm.response.json().statement_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "01699fed-191e-5e53-89b9-bb2f46ee6ad7",
+          "name": "Download PDF statement",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/statement/{{statementId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "statement",
+                "{{statementId}}"
+              ]
+            },
+            "description": "Only the user who generated the statement can download it."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 3000);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"is a PDF\", () => pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/pdf\"));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "2b145c2c-8e9d-5f49-a253-801f6d2fcd89",
+      "name": "06 Virtual cards and the AI fraud check",
+      "description": "The new customer issues virtual Visa cards and then tries a large transfer. On a fresh database no model is deployed yet, so the heuristic fallback scores anything above 10,000 at 0.7 and the transfer is **held for review**. Once the Gradient Boosting model is deployed (folder 09) it decides instead, so this request accepts either outcome.",
+      "item": [
+        {
+          "id": "e36018a0-6473-544d-96d2-bbad62424c8a",
+          "name": "Login as new customer: request OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/request-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "request-otp"
+              ]
+            },
+            "description": "Step 1 of the two-step login for the **new customer**. The password is checked (3 wrong attempts lock the account), then a 6-digit OTP is emailed. Locally every email lands in Mailpit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\",\n  \"password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "859432d3-2dfc-52fb-9d06-cf8ec5c9f01b",
+          "name": "Login as new customer: read OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{newEmail}}\" subject:\"Your Login OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{newEmail}}\" subject:\"Your Login OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the newest login OTP email from the Mailpit API and stores it in `loginOtp`. Retries for a few seconds while the Celery worker delivers the email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"loginOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"loginOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "712e75a4-4034-5eee-a411-b58fe0589c40",
+          "name": "Login as new customer: verify OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/verify-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "verify-otp"
+              ]
+            },
+            "description": "Step 2: exchanges the OTP for `access_token` (15 min) and `refresh_token` (1 day) **httpOnly cookies**. Postman keeps them in its cookie jar, so every following request is authenticated as this user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\",\n  \"otp\": \"{{loginOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"auth cookies are set\", () => pm.expect(pm.cookies.has(\"access_token\")).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "5bc3515e-2b59-5ca2-ae39-a9b6e747a12c",
+          "name": "Create virtual card",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/virtual-card/create",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "virtual-card",
+                "create"
+              ]
+            },
+            "description": "Issues a Visa-style card: 16-digit number with a Luhn check digit, CVV stored only as an **argon2 hash**, currency must match the account. It starts pending until an account executive activates it.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"bank_account_id\": \"{{newAccountId}}\",\n  \"card_type\": \"debit\",\n  \"currency\": \"USD\",\n  \"daily_limit\": 1000,\n  \"monthly_limit\": 5000,\n  \"name_on_card\": \"ADA LOVELACE\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set(\"cardId\", pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "c81a1985-438f-5d3e-87ad-65f97d2cb282",
+          "name": "Create spare card",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/virtual-card/create",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "virtual-card",
+                "create"
+              ]
+            },
+            "description": "A second card, deleted in the next step.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"bank_account_id\": \"{{newAccountId}}\",\n  \"card_type\": \"debit\",\n  \"currency\": \"USD\",\n  \"daily_limit\": 200,\n  \"monthly_limit\": 800,\n  \"name_on_card\": \"ADA LOVELACE\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set(\"spareCardId\", pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "e10281d7-22ce-505e-8a4f-f348aca551fa",
+          "name": "Delete spare card",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/virtual-card/{{spareCardId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "virtual-card",
+                "{{spareCardId}}"
+              ]
+            },
+            "description": "Owners can delete a card with zero balance and no physical card request."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "01559853-1a01-5fb0-8eb0-882bce3e22b0",
+          "name": "Large transfer scored by AI",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{bigTransferKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bank-account/transfer/initiate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bank-account",
+                "transfer",
+                "initiate"
+              ]
+            },
+            "description": "Every transfer and withdrawal is scored before money moves. A response of **400 flagged** includes the `risk_score` and the top contributing features; the transaction is held and lands in the review queue.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sender_account_id\": \"{{newAccountId}}\",\n  \"receiver_account_number\": \"{{customerAccountNumber}}\",\n  \"amount\": 15000,\n  \"security_answer\": \"{{securityAnswer}}\",\n  \"description\": \"Urgent invoice\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"bigTransferKey\", pm.variables.replaceIn(\"{{$guid}}\"));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is one of 202, 400\", () => pm.expect([202, 400]).to.include(pm.response.code));",
+                  "const body = pm.response.json();",
+                  "const flagged = pm.response.code === 400 && JSON.stringify(body).includes(\"flagged\");",
+                  "pm.collectionVariables.set(\"wasFlagged\", flagged ? \"yes\" : \"no\");",
+                  "if (flagged) {",
+                  "    pm.test(\"risk analysis returned\", () => pm.expect(body.detail.risk_analysis.risk_score).to.be.at.least(0.7));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "eaa1e957-bbec-518b-b97c-c24833ea6821",
+      "name": "07 Account executive: cards and fraud review",
+      "description": "The executive activates the card and works the fraud review queue. Verdicts are saved as training labels for the next model.",
+      "item": [
+        {
+          "id": "b1ba82e6-2636-5254-8b2f-fcc4795e6569",
+          "name": "Login as account executive: request OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/request-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "request-otp"
+              ]
+            },
+            "description": "Step 1 of the two-step login for the **account executive**. The password is checked (3 wrong attempts lock the account), then a 6-digit OTP is emailed. Locally every email lands in Mailpit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{executiveEmail}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "37c34e36-015b-5d86-b563-8b167514ec6a",
+          "name": "Login as account executive: read OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{executiveEmail}}\" subject:\"Your Login OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{executiveEmail}}\" subject:\"Your Login OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the newest login OTP email from the Mailpit API and stores it in `loginOtp`. Retries for a few seconds while the Celery worker delivers the email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"loginOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"loginOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "959b88f3-0715-5a78-bf66-919e2d1ac86f",
+          "name": "Login as account executive: verify OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/verify-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "verify-otp"
+              ]
+            },
+            "description": "Step 2: exchanges the OTP for `access_token` (15 min) and `refresh_token` (1 day) **httpOnly cookies**. Postman keeps them in its cookie jar, so every following request is authenticated as this user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{executiveEmail}}\",\n  \"otp\": \"{{loginOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"auth cookies are set\", () => pm.expect(pm.cookies.has(\"access_token\")).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "1e8da8b3-02ea-533c-8bd1-e3ec82d07fc4",
+          "name": "Activate virtual card",
+          "request": {
+            "method": "PATCH",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/virtual-card/{{cardId}}/activate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "virtual-card",
+                "{{cardId}}",
+                "activate"
+              ]
+            },
+            "description": "**Account executive only.** Activates the card and emails the owner."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "af757f8b-eeb3-5927-8c30-15d8876a862d",
+          "name": "Risk history (review queue)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transaction/risk-history?min_risk_score=0.7&limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transaction",
+                "risk-history"
+              ],
+              "query": [
+                {
+                  "key": "min_risk_score",
+                  "value": "0.7"
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                },
+                {
+                  "key": "user_id",
+                  "value": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "**Account executive only.** Every scored transaction with its risk score, contributing features and review state. Leave `user_id` empty to see all customers."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "const flagged = pm.response.json().items.filter((i) => i.review_status === \"flagged\" && Number(i.amount) === 15000);",
+                  "if (flagged.length) pm.collectionVariables.set(\"flaggedTransactionId\", flagged[0].transaction_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "8e684f35-136f-5787-9c88-b1e941fe8cac",
+          "name": "Review: fraud cannot be approved",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transaction/{{flaggedTransactionId}}/review",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transaction",
+                "{{flaggedTransactionId}}",
+                "review"
+              ]
+            },
+            "description": "Guard: a transaction confirmed as fraud can never be approved for payment.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"is_fraud\": true,\n  \"approve_transaction\": true,\n  \"notes\": \"Contradictory verdict\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"wasFlagged\") !== \"yes\") { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 400\", () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "4a767dca-91cb-5387-a93f-08cdcc91b3b7",
+          "name": "Review: clear and approve",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/transaction/{{flaggedTransactionId}}/review",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transaction",
+                "{{flaggedTransactionId}}",
+                "review"
+              ]
+            },
+            "description": "Records the verdict first (so it survives even if payment fails), then executes the held transfer under row locks. `is_fraud: true` marks it as confirmed fraud instead. Both verdicts become labels for the next training run.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"is_fraud\": false,\n  \"approve_transaction\": true,\n  \"notes\": \"Customer confirmed by phone\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get(\"wasFlagged\") !== \"yes\") { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"held transfer executed\", () => pm.expect(pm.response.json().transaction_status).to.eql(\"completed\"));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "c59f8520-1f1a-546a-a422-cad600a6923b",
+      "name": "08 Customer: card operations",
+      "description": "Back as the card owner.",
+      "item": [
+        {
+          "id": "1a02c4a1-ef30-5222-86f5-a0224426d60a",
+          "name": "Login as new customer: request OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/request-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "request-otp"
+              ]
+            },
+            "description": "Step 1 of the two-step login for the **new customer**. The password is checked (3 wrong attempts lock the account), then a 6-digit OTP is emailed. Locally every email lands in Mailpit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\",\n  \"password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "d75e247f-8798-5aed-b205-ad6a74741a13",
+          "name": "Login as new customer: read OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{newEmail}}\" subject:\"Your Login OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{newEmail}}\" subject:\"Your Login OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the newest login OTP email from the Mailpit API and stores it in `loginOtp`. Retries for a few seconds while the Celery worker delivers the email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"loginOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"loginOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "a02cc608-e49b-5be6-9d04-2317d5cdff23",
+          "name": "Login as new customer: verify OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/verify-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "verify-otp"
+              ]
+            },
+            "description": "Step 2: exchanges the OTP for `access_token` (15 min) and `refresh_token` (1 day) **httpOnly cookies**. Postman keeps them in its cookie jar, so every following request is authenticated as this user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\",\n  \"otp\": \"{{loginOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"auth cookies are set\", () => pm.expect(pm.cookies.has(\"access_token\")).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "635f4baf-1777-588d-8563-15915230b176",
+          "name": "Top up virtual card",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{topupKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/virtual-card/{{cardId}}/top-up",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "virtual-card",
+                "{{cardId}}",
+                "top-up"
+              ]
+            },
+            "description": "Moves money from the owner's own account to the card under a row lock. Idempotent.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"account_number\": \"{{newAccountNumber}}\",\n  \"amount\": 250,\n  \"description\": \"Card top-up\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"topupKey\", pm.variables.replaceIn(\"{{$guid}}\"));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "f2bce46c-08da-5b80-b993-f791a2326c59",
+          "name": "Block virtual card",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/virtual-card/{{cardId}}/block",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "virtual-card",
+                "{{cardId}}",
+                "block"
+              ]
+            },
+            "description": "The card owner or an account executive can block a card. The owner is notified by email.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"block_reason\": \"lost\",\n  \"block_reason_description\": \"Phone with the card details was lost\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "3b0021c9-9471-50bd-9763-ffc193d01f5c",
+      "name": "09 Machine learning: super admin",
+      "description": "The fraud model's lifecycle. Training reads the last N days of transactions, builds 60+ features per transaction, labels them from analyst verdicts, trains a **Gradient Boosting** classifier and registers it in **MLflow**. Celery beat also runs this on a schedule (daily and weekly training, daily evaluation, weekly auto-deploy).",
+      "item": [
+        {
+          "id": "47a125ec-24bf-53e2-a791-1cea9545ffdf",
+          "name": "Login as super admin: request OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/request-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "request-otp"
+              ]
+            },
+            "description": "Step 1 of the two-step login for the **super admin**. The password is checked (3 wrong attempts lock the account), then a 6-digit OTP is emailed. Locally every email lands in Mailpit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{adminEmail}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "ea2285b5-b95e-5909-af82-c9dbcd2d080a",
+          "name": "Login as super admin: read OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{adminEmail}}\" subject:\"Your Login OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{adminEmail}}\" subject:\"Your Login OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the newest login OTP email from the Mailpit API and stores it in `loginOtp`. Retries for a few seconds while the Celery worker delivers the email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"loginOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"loginOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "748a5472-5d28-5c0a-bf99-2293347a1550",
+          "name": "Login as super admin: verify OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/verify-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "verify-otp"
+              ]
+            },
+            "description": "Step 2: exchanges the OTP for `access_token` (15 min) and `refresh_token` (1 day) **httpOnly cookies**. Postman keeps them in its cookie jar, so every following request is authenticated as this user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{adminEmail}}\",\n  \"otp\": \"{{loginOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"auth cookies are set\", () => pm.expect(pm.cookies.has(\"access_token\")).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "5428d846-18c5-5cff-a573-35c8fc9a28d8",
+          "name": "ML status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/ml/status",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "ml",
+                "status"
+              ]
+            },
+            "description": "**Super admin only.** Deployed model, its metrics and model counts by status."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "744ebcd2-bc80-5439-a82f-d834274dffee",
+          "name": "Train model (synchronous)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/ml/train",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "ml",
+                "train"
+              ]
+            },
+            "description": "Trains in the request so you see the metrics straight away (AUC, precision, recall, F1, confusion matrix). Use `run_async: true` to queue it on the `ml_tasks` Celery queue instead.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"days_lookback\": 120,\n  \"run_async\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "const body = pm.response.json();",
+                  "pm.collectionVariables.set(\"modelId\", body.model.id);",
+                  "pm.test(\"metrics reported\", () => pm.expect(body.metrics).to.have.property(\"auc\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "e846482a-7693-51f3-936c-d57847fc0aee",
+          "name": "List models",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/ml/models?limit=10",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "ml",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "10"
+                },
+                {
+                  "key": "status",
+                  "value": "ready",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Recent models, optionally filtered by status (training, ready, deployed, failed, archived)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "3f49c3c3-439f-500e-ab21-3bb4315b6ac8",
+          "name": "Get model",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/ml/models/{{modelId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "ml",
+                "models",
+                "{{modelId}}"
+              ]
+            },
+            "description": "One model with its metrics and MLflow run and model URIs."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "cbccd6f4-d6ab-5bbb-a654-4dec9b15fd54",
+          "name": "Deploy model",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/ml/deploy",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "ml",
+                "deploy"
+              ]
+            },
+            "description": "Archives the current model, deploys this one and points the MLflow registry alias `production` at its version. The next transaction is scored by it.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model_id\": \"{{modelId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"model deployed\", () => pm.expect(pm.response.json().model.status).to.eql(\"deployed\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "5e95de6f-33e9-58b4-82ab-231ad37b6a6a",
+          "name": "Evaluate model",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/ml/evaluate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "ml",
+                "evaluate"
+              ]
+            },
+            "description": "Compares the model's live predictions with **confirmed analyst verdicts** over a period (default 30 days) and logs the metrics to MLflow.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model_id\": \"{{modelId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "43ec92ce-fb6f-571b-bc06-d185d22cc6d7",
+          "name": "Auto-deploy best model",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/ml/auto-deploy?performance_threshold=0.85",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "ml",
+                "auto-deploy"
+              ],
+              "query": [
+                {
+                  "key": "performance_threshold",
+                  "value": "0.85"
+                }
+              ]
+            },
+            "description": "Queues the auto-deploy task: picks the best READY model with AUC at or above the threshold and deploys it only if it beats the current one."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 202\", () => pm.response.to.have.status(202));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "a536a390-2373-5cf3-9bdf-2387f8e0e6cd",
+          "name": "Train with defaults (background)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/ml/train/default",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "ml",
+                "train",
+                "default"
+              ]
+            },
+            "description": "Queues training with the default hyperparameters and returns the Celery task id."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "9cfdae80-0a8f-5ec6-b0d4-03ff0e596346",
+      "name": "10 Session and password",
+      "description": "Token refresh, logout and the password reset flow.",
+      "item": [
+        {
+          "id": "d1afb5d0-ccdf-5acc-89f0-7a76c0cc3a21",
+          "name": "Login as new customer: request OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/request-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "request-otp"
+              ]
+            },
+            "description": "Step 1 of the two-step login for the **new customer**. The password is checked (3 wrong attempts lock the account), then a 6-digit OTP is emailed. Locally every email lands in Mailpit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\",\n  \"password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "f27313f9-6ed8-58c8-b765-376f4f802241",
+          "name": "Login as new customer: read OTP from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{newEmail}}\" subject:\"Your Login OTP\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{newEmail}}\" subject:\"Your Login OTP\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: reads the newest login OTP email from the Mailpit API and stores it in `loginOtp`. Retries for a few seconds while the Celery worker delivers the email."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/\\b(\\d{6})\\b/);",
+                  "            pm.test(\"loginOtp found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"loginOtp\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "114a0e02-b124-52f0-bc84-6d4703d1fa4e",
+          "name": "Login as new customer: verify OTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/login/verify-otp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "login",
+                "verify-otp"
+              ]
+            },
+            "description": "Step 2: exchanges the OTP for `access_token` (15 min) and `refresh_token` (1 day) **httpOnly cookies**. Postman keeps them in its cookie jar, so every following request is authenticated as this user.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\",\n  \"otp\": \"{{loginOtp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"auth cookies are set\", () => pm.expect(pm.cookies.has(\"access_token\")).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "4cf4313a-440e-5a49-8154-86f6e06f965e",
+          "name": "Refresh access token",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/auth/refresh",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "refresh"
+              ]
+            },
+            "description": "Uses the `refresh_token` cookie to issue a fresh access token cookie."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "e07031aa-8d4a-599b-95eb-6b721637ef0e",
+          "name": "Logout",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/auth/logout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "logout"
+              ]
+            },
+            "description": "Clears the auth cookies."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "37705591-ff12-5f1d-b01a-bd2d63b96abd",
+          "name": "Profile after logout",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/profile/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "profile",
+                "me"
+              ]
+            },
+            "description": "Without cookies every protected route returns **401**."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 401\", () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "b71478d0-0903-5e1a-8b0c-8bbe5c14bcbf",
+          "name": "Request password reset",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/request-password-reset",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "request-password-reset"
+              ]
+            },
+            "description": "Always answers the same way whether or not the email exists, so accounts cannot be enumerated.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{newEmail}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"mailRequestedAt\", new Date().toISOString());",
+                  "pm.collectionVariables.set(\"mailAttempt\", \"0\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "2e62cac8-8b02-51e9-8450-24bb3fc2c460",
+          "name": "Read reset link from Mailpit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{mailpitUrl}}/search?query=to:\"{{newEmail}}\" subject:\"Reset Your Password\"&limit=5",
+              "host": [
+                "{{mailpitUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "query",
+                  "value": "to:\"{{newEmail}}\" subject:\"Reset Your Password\""
+                },
+                {
+                  "key": "limit",
+                  "value": "5"
+                }
+              ]
+            },
+            "description": "Local dev helper: extracts the reset token."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 1200);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const since = Date.parse(pm.collectionVariables.get(\"mailRequestedAt\") || 0) - 5000;",
+                  "const attempt = Number(pm.collectionVariables.get(\"mailAttempt\") || 0);",
+                  "const used = JSON.parse(pm.collectionVariables.get(\"mailUsedIds\") || \"[]\");",
+                  "const fresh = (pm.response.json().messages || []).filter((m) => Date.parse(m.Created) >= since && !used.includes(m.ID));",
+                  "",
+                  "if (!fresh.length && attempt < 15) {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", String(attempt + 1));",
+                  "    pm.execution.setNextRequest(pm.info.requestId);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"mailAttempt\", \"0\");",
+                  "    pm.test(\"email arrived in Mailpit\", () => pm.expect(fresh.length).to.be.above(0));",
+                  "    if (fresh.length) {",
+                  "        used.push(fresh[0].ID);",
+                  "        pm.collectionVariables.set(\"mailUsedIds\", JSON.stringify(used.slice(-50)));",
+                  "        pm.sendRequest(pm.variables.get(\"mailpitUrl\") + \"/message/\" + fresh[0].ID, (err, res) => {",
+                  "            const match = (res.json().Text || \"\").match(/reset-password\\/([^\\s\\\"<]+)/);",
+                  "            pm.test(\"resetToken found in email\", () => pm.expect(match, \"no match in email body\").to.not.be.null);",
+                  "            if (match) pm.collectionVariables.set(\"resetToken\", match[1]);",
+                  "        });",
+                  "    }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "19ae5b4c-7e03-5f4a-9e1a-d08448b08714",
+          "name": "Reset password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/reset-password/{{resetToken}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "reset-password",
+                "{{resetToken}}"
+              ]
+            },
+            "description": "Sets a new password with a signed, short-lived token and unlocks the account.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"new_password\": \"{{newPassword}}\",\n  \"confirm_password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "f22fe281-5f53-5da5-97d0-c17764b0ebba",
+      "name": "11 Extras (run manually)",
+      "description": "Requests that need a file, a Cloudinary account or a branch manager login. Excluded from the automated run.",
+      "item": [
+        {
+          "id": "e6945679-6469-59a3-917d-666d33e7ec93",
+          "name": "Upload profile photo",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/profile/upload/profile_photo",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "profile",
+                "upload",
+                "profile_photo"
+              ]
+            },
+            "description": "Multipart upload (JPEG or PNG, max 5 MB). The file is validated and pushed to Cloudinary by a Celery worker. `image_type` is `profile_photo`, `id_photo` or `signature_photo`. Needs Cloudinary keys in `.envs/.env.local`.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": []
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 202\", () => pm.response.to.have.status(202));",
+                  "pm.collectionVariables.set(\"uploadTaskId\", pm.response.json().task_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "ee802c8a-37b1-5ed8-ab1a-ce3934183944",
+          "name": "Upload status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/profile/upload/{{uploadTaskId}}/status",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "profile",
+                "upload",
+                "{{uploadTaskId}}",
+                "status"
+              ]
+            },
+            "description": "Polls the Celery task of an upload."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "5b8625b3-8e71-5d69-b909-9370ca5c5abf",
+          "name": "List all profiles (branch manager)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/profile/all?skip=0&limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "profile",
+                "all"
+              ],
+              "query": [
+                {
+                  "key": "skip",
+                  "value": "0"
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "**Branch manager only**, everyone else gets 403."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is one of 200, 403\", () => pm.expect([200, 403]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "369ea99f-fa31-5d49-8a54-9b9c6501089e",
+          "name": "Delete next of kin",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/next-of-kin/{{nextOfKinId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "next-of-kin",
+                "{{nextOfKinId}}"
+              ]
+            },
+            "description": "Removes one next of kin."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 204\", () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "mailRequestedAt",
+      "value": ""
+    },
+    {
+      "key": "mailAttempt",
+      "value": "0"
+    },
+    {
+      "key": "mailUsedIds",
+      "value": "[]"
+    },
+    {
+      "key": "loginOtp",
+      "value": ""
+    },
+    {
+      "key": "newEmail",
+      "value": ""
+    },
+    {
+      "key": "newIdNo",
+      "value": ""
+    },
+    {
+      "key": "newUsername",
+      "value": ""
+    },
+    {
+      "key": "activationToken",
+      "value": ""
+    },
+    {
+      "key": "nextOfKinId",
+      "value": ""
+    },
+    {
+      "key": "newAccountId",
+      "value": ""
+    },
+    {
+      "key": "newAccountNumber",
+      "value": ""
+    },
+    {
+      "key": "withdrawKey",
+      "value": ""
+    },
+    {
+      "key": "transferKey",
+      "value": ""
+    },
+    {
+      "key": "bigTransferKey",
+      "value": ""
+    },
+    {
+      "key": "topupKey",
+      "value": ""
+    },
+    {
+      "key": "customerAccountId",
+      "value": ""
+    },
+    {
+      "key": "customerAccountNumber",
+      "value": ""
+    },
+    {
+      "key": "transferReference",
+      "value": ""
+    },
+    {
+      "key": "transferOtp",
+      "value": ""
+    },
+    {
+      "key": "statementId",
+      "value": ""
+    },
+    {
+      "key": "cardId",
+      "value": ""
+    },
+    {
+      "key": "spareCardId",
+      "value": ""
+    },
+    {
+      "key": "wasFlagged",
+      "value": "no"
+    },
+    {
+      "key": "flaggedTransactionId",
+      "value": ""
+    },
+    {
+      "key": "modelId",
+      "value": ""
+    },
+    {
+      "key": "resetToken",
+      "value": ""
+    },
+    {
+      "key": "uploadTaskId",
+      "value": ""
+    },
+    {
+      "key": "depositAmount",
+      "value": "25000"
+    }
+  ]
+}
