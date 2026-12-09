@@ -2,7 +2,7 @@
 
 <img src="docs/assets/banner.png" alt="NextGen Bank: a FastAPI banking API where every transfer is scored by a fraud model before any money moves" width="100%" />
 
-<p>
+<p align="center">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13" />
   <img src="https://img.shields.io/badge/FastAPI-0.138-009688?logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL 16" />
