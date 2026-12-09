@@ -5,7 +5,6 @@ from uuid import UUID
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from ...api.routes.auth.deps import SessionDep
 from ...core.ai.config import ai_settings
 from ...core.ai.models import TransactionRiskScore
 from ...core.logging import get_logger
@@ -160,81 +159,3 @@ class TransactionAIService:
         except Exception as e:
             logger.error(f"Error fetching risk history: {str(e)}")
             raise
-
-
-async def review_flagged_transaction(
-    self,
-    transaction_id: UUID,
-    reviewer_id: UUID,
-    is_fraud: bool,
-    session: SessionDep,
-    notes: str | None = None,
-    approve_transaction: bool = False,
-) -> dict[str, Any]:
-    try:
-        tx_stmt = (
-            select(Transaction, TransactionRiskScore)
-            .join(TransactionRiskScore)
-            .where(
-                Transaction.id == TransactionRiskScore.transaction_id,
-                Transaction.id == transaction_id,
-            )
-        )
-
-        result = await session.exec(tx_stmt)
-        tx_risk = result.first()
-
-        if not tx_risk:
-            raise ValueError(
-                f"Transaction {transaction_id} not found or has no risk score"
-            )
-
-        transaction, risk_score = tx_risk
-
-        risk_score.is_confirmed_fraud = is_fraud
-        risk_score.reviewed_by = reviewer_id
-
-        transaction.ai_review_status = (
-            AIReviewStatusEnum.CONFIRMED_FRAUD
-            if is_fraud
-            else AIReviewStatusEnum.CLEARED
-        )
-
-        if not transaction.transaction_metadata:
-            transaction.transaction_metadata = {}
-
-        transaction.transaction_metadata["fraud_review"] = {
-            "reviewed_at": datetime.now(timezone.utc).isoformat(),
-            "reviewed_by": str(reviewer_id),
-            "is_fraud": is_fraud,
-            "notes": notes or "",
-        }
-
-        if approve_transaction and not is_fraud:
-            from ...api.services.transaction import (
-                _complete_approved_transfer,
-                _complete_approved_withdrawal,
-            )
-
-            if transaction.transaction_type == "Transfer":
-                await _complete_approved_transfer(transaction, session)
-            elif transaction.transaction_type == "Withdrawal":
-                await _complete_approved_withdrawal(transaction, session)
-
-        session.add(transaction)
-        session.add(risk_score)
-
-        await session.commit()
-
-        return {
-            "status": "success",
-            "transaction_id": str(transaction.id),
-            "is_fraud": is_fraud,
-            "approved": approve_transaction and not is_fraud,
-            "new_status": transaction.ai_review_status,
-        }
-    except Exception as e:
-        logger.error(f"Error reviewing flagged transaction: {str(e)}")
-
-        await session.rollback()
-        raise
