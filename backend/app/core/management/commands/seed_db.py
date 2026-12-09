@@ -313,7 +313,7 @@ async def create_bank_accounts(session: AsyncSession, users):
                 account_status=AccountStatusEnum.Active,
                 account_number=account_number,
                 account_name=f"{user.first_name} {user.last_name}",
-                balance=float(random.randint(1000, 50000)),
+                balance=Decimal(random.randint(1000, 50000)),
                 is_primary=j == 0,  # First account is primary
                 kyc_submitted=True,
                 kyc_verified=True,

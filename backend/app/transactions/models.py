@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import func, text
 from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.mutable import MutableDict
 from sqlmodel import Column, Field, Relationship, SQLModel
 
 from .schema import TransactionBaseSchema
@@ -66,9 +67,10 @@ class Transaction(TransactionBaseSchema, table=True):
             onupdate=func.current_timestamp(),
         ),
     )
+    # ! MutableDict makes in-place key updates dirty the row, plain JSONB silently drops them
     transaction_metadata: dict | None = Field(
         default=None,
-        sa_column=Column(JSONB),
+        sa_column=Column(MutableDict.as_mutable(JSONB)),
     )
     sender_account: "BankAccount" = Relationship(
         back_populates="sent_transactions",
