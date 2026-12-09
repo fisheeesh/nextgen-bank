@@ -1,54 +1,62 @@
 #!/bin/bash
 
-set -e
+set -euo pipefail
 
-if [ -z "$DIGITAL_OCEAN_IP_ADDRESS"]; then
-echo "Error: DIGITAL_OCEAN_IP_ADDRESS not defined"
-exit 1
+if [ -z "${DIGITAL_OCEAN_IP_ADDRESS:-}" ]; then
+    echo "Error: DIGITAL_OCEAN_IP_ADDRESS not defined"
+    exit 1
 fi
+
+if [ ! -f ./.envs/.env.production ]; then
+    echo "Error: .envs/.env.production not found (copy .envs/.env.production.example and fill it in)"
+    exit 1
+fi
+
+SERVER="root@${DIGITAL_OCEAN_IP_ADDRESS}"
 
 cleanup_local() {
     echo "Cleaning up local temporary files..."
-    rm -rf ./project.tar
+    rm -f ./project.tar
 }
 
 trap cleanup_local EXIT
 
 echo "Creating project archive..."
-
 git archive --format tar --output ./project.tar main
 
-echo "Uploading project... Please be patient."
-
-rsync -avz --progress ./project.tar root@$DIGITAL_OCEAN_IP_ADDRESS:/tmp/project.tar
+echo "Uploading project and production env... Please be patient."
+rsync -avz --progress ./project.tar "${SERVER}:/tmp/project.tar"
+rsync -avz ./.envs/.env.production "${SERVER}:/tmp/nextgen.env.production"
 
 echo "Building and deploying on the server..."
 
-ssh -o StrictHostKeyChecking=no root@$DIGITAL_OCEAN_IP_ADDRESS <<'ENDSSH'
+ssh -o StrictHostKeyChecking=accept-new "${SERVER}" <<'ENDSSH'
 
-set -e
+set -euo pipefail
+
+APP_DIR=/opt/nextgen-bank
 
 cleanup_remote() {
-    echo "Cleaning up remote temporary files and directories..."
-    rm -rf /tmp/project.tar
+    echo "Cleaning up remote temporary files..."
+    rm -f /tmp/project.tar /tmp/nextgen.env.production
 }
 
 trap cleanup_remote EXIT
 
-TEMP_DIR=$(mktemp -d)
-echo "Extracting project to $TEMP_DIR"
-tar -xf /tmp/project.tar -D "$TEMP_DIR"
+echo "Extracting project to $APP_DIR"
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/.envs"
+tar -xf /tmp/project.tar -C "$APP_DIR"
+install -m 600 /tmp/nextgen.env.production "$APP_DIR/.envs/.env.production"
 
-echo "Stopping and removing existing containers..."
+docker network inspect nextgen_prod_nw >/dev/null 2>&1 || docker network create nextgen_prod_nw
 
-docker compose -f "$TEMP_DIR/production.yml" down --remove-orphans
+echo "Building and starting containers..."
+docker compose -f "$APP_DIR/production.yml" up --build -d --remove-orphans
 
-echo "Pruning unused Docker resources..."
-docker system prune -af
-
-echo "Building and starting new containers..."
-docker compose -f "$TEMP_DIR/production.yml" up --build-d --remove-orphans
+echo "Pruning dangling images..."
+docker image prune -f
 
 ENDSSH
-echo "Deployment completed successfully."
 
+echo "Deployment completed successfully."
