@@ -65,7 +65,7 @@ logger = logging.getLogger(__name__)
 # Constants
 NUM_USERS = 20
 NUM_TRANSACTIONS_PER_USER = 50
-NUM_FRAUD_TRANSACTIONS = 10  # Number of transactions to mark as fraudulent
+NUM_FRAUD_TRANSACTIONS = 40
 TRANSACTION_DATE_RANGE = 90  # Days to spread transactions over
 
 # Sample data
@@ -384,8 +384,11 @@ async def create_transactions(
             # Set up transaction details based on type
             transaction_id = uuid.uuid4()
             transaction_reference = f"TRN{uuid.uuid4().hex[:8].upper()}"
-            transaction_date = start_date + timedelta(
-                days=random.randint(0, date_range_days)
+            transaction_date = min(
+                (start_date + timedelta(days=random.randint(0, date_range_days))).replace(
+                    hour=random.randint(8, 21), minute=random.randint(0, 59)
+                ),
+                today,
             )
             amount = Decimal(str(random.uniform(10.0, 1000.0))).quantize(
                 Decimal("0.01")
@@ -486,74 +489,87 @@ async def create_transactions(
     # Commit to save transactions
     await session.commit()
 
-    # Mark some transactions as potential fraud for ML training
-    fraud_candidates = []
-    for transaction in transactions:
-        # Select transfers from the last 30 days with higher amounts for fraud candidates
-        if (
-            transaction.transaction_type == TransactionTypeEnum.Transfer
-            and transaction.amount > Decimal("500.0")
-            and (today - transaction.created_at).days <= 30
-        ):
-            fraud_candidates.append(transaction)
+    # * fraud is injected with real patterns (large, late night, bursts) so the model has signal to learn
+    customer_accounts = [
+        account
+        for account in accounts
+        if account.user_id not in {getattr(account_executive, "id", None), getattr(teller, "id", None)}
+    ]
+    fraud_created = 0
+    fraud_scores = []
 
-    # Choose random transactions to mark as fraud
-    if fraud_candidates:
-        fraud_transactions = random.sample(
-            fraud_candidates, min(num_fraud_transactions, len(fraud_candidates))
+    while fraud_created < num_fraud_transactions and len(customer_accounts) > 1:
+        sender_account = random.choice(customer_accounts)
+        burst_start = (today - timedelta(days=random.randint(1, 60))).replace(
+            hour=random.randint(0, 4), minute=random.randint(0, 59)
         )
 
-        for transaction in fraud_transactions:
-            # Mark as flagged or confirmed fraud
-            if random.random() > 0.5:
-                transaction.ai_review_status = AIReviewStatusEnum.FLAGGED
-            else:
-                transaction.ai_review_status = AIReviewStatusEnum.CONFIRMED_FRAUD
+        for burst_index in range(random.randint(2, 4)):
+            if fraud_created >= num_fraud_transactions:
+                break
 
-            # Add risk score for ML training
-            risk_score = TransactionRiskScore(
-                id=uuid.uuid4(),
-                transaction_id=transaction.id,
-                risk_score=random.uniform(0.75, 0.99),
-                risk_factors={
-                    "amount": float(transaction.amount),
-                    "time_of_day": transaction.created_at.hour,
-                    "unusual_amount": True,
-                    "unusual_pattern": True,
-                    "velocity": random.uniform(0.7, 0.9),
-                },
-                ai_model_version="seed_data_v1.0",
-                is_confirmed_fraud=transaction.ai_review_status
-                == AIReviewStatusEnum.CONFIRMED_FRAUD,
-                reviewed_by=(
-                    account_executive.id
-                    if account_executive
-                    and transaction.ai_review_status
-                    == AIReviewStatusEnum.CONFIRMED_FRAUD
-                    else None
-                ),
+            receiver_account = random.choice(
+                [a for a in customer_accounts if a.user_id != sender_account.user_id]
             )
+            amount = Decimal(str(random.uniform(4000.0, 20000.0))).quantize(Decimal("0.01"))
+            created_at = burst_start + timedelta(minutes=burst_index * random.randint(2, 9))
+            confirmed = random.random() < 0.85
 
-            session.add(risk_score)
-
-            # Add fraud details to transaction metadata
-            if not transaction.transaction_metadata:
-                transaction.transaction_metadata = {}
-
-            transaction.transaction_metadata["fraud_review"] = {
-                "reviewed_at": datetime.now(timezone.utc).isoformat(),
-                "is_fraud": transaction.ai_review_status
-                == AIReviewStatusEnum.CONFIRMED_FRAUD,
-                "notes": "Suspicious transfer pattern detected during seeding",
-            }
-
+            transaction = Transaction(
+                id=uuid.uuid4(),
+                amount=amount,
+                description="Urgent transfer",
+                reference=f"TRF{uuid.uuid4().hex[:8].upper()}",
+                transaction_type=TransactionTypeEnum.Transfer,
+                transaction_category=TransactionCategoryEnum.Debit,
+                status=TransactionStatusEnum.Failed,
+                balance_before=sender_account.balance,
+                balance_after=sender_account.balance,
+                sender_account_id=sender_account.id,
+                sender_id=sender_account.user_id,
+                receiver_account_id=receiver_account.id,
+                receiver_id=receiver_account.user_id,
+                created_at=created_at,
+                ai_review_status=(
+                    AIReviewStatusEnum.CONFIRMED_FRAUD if confirmed else AIReviewStatusEnum.FLAGGED
+                ),
+                transaction_metadata={
+                    "from_currency": sender_account.currency.value,
+                    "to_currency": receiver_account.currency.value,
+                    "account_number": sender_account.account_number,
+                    "counterparty_account": receiver_account.account_number,
+                    "fraud_review": {
+                        "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                        "is_fraud": confirmed,
+                        "notes": "Seeded fraud pattern: large late-night burst",
+                    },
+                },
+            )
             session.add(transaction)
+            fraud_scores.append(
+                TransactionRiskScore(
+                    id=uuid.uuid4(),
+                    transaction_id=transaction.id,
+                    risk_score=random.uniform(0.75, 0.99),
+                    risk_factors={
+                        "amount": float(amount),
+                        "hour_of_day": created_at.hour,
+                        "burst_position": burst_index + 1,
+                    },
+                    ai_model_version="seed_data_v2.0",
+                    is_confirmed_fraud=confirmed,
+                    reviewed_by=account_executive.id if account_executive and confirmed else None,
+                )
+            )
+            transactions.append(transaction)
+            fraud_created += 1
 
-    # Commit all changes
+    await session.flush()
+    session.add_all(fraud_scores)
     await session.commit()
 
     logger.info(
-        f"Created {len(transactions)} transactions with {num_fraud_transactions} marked as potential fraud"
+        f"Created {len(transactions)} transactions including {fraud_created} seeded fraud patterns"
     )
     return transactions
 
