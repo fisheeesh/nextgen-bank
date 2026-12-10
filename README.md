@@ -388,4 +388,4 @@ All settings come from environment variables:
 
 ## License
 
-Released under the [MIT License](LICENSE). Copyright (c) 2026 Swam Yi Phyo.
+Released under the [MIT License](LICENSE).
